@@ -1671,15 +1671,7 @@ async function plateAdvisoriesAndReferences(runtime) {
     await runtime.driver.readProjection("parity:raster-state:");
   runtime.result.diagnostics.chart_reference_controls =
     await runtime.driver.readProjection("tray-option-accessory-");
-  const accessoryAction = runtime.platform === "web"
-    ? "tray-option-accessory-tac"
-    : "chart-reference-button";
-  await runtime.action("open TAC family choices", "chart-family-button", {
-    complete: () => runtime.driver.readElement(accessoryAction),
-  });
-  await runtime.action("open TAC reference document", accessoryAction, {
-    complete: () => runtime.driver.readElement("page:plate"),
-  });
+  await openTacReferenceDocument(runtime);
 
   const legendOption = await selectTrayOptionMatching(runtime, "plate-chart-button", legend.label_contains);
   runtime.check("plate.legend", Boolean(legendOption), legendOption.text);
@@ -1691,6 +1683,20 @@ async function plateAdvisoriesAndReferences(runtime) {
 
   const insetOption = await selectTrayOptionMatching(runtime, "plate-chart-button", inset.label_contains);
   runtime.check("plate.inset", Boolean(insetOption), insetOption.text);
+}
+
+export async function openTacReferenceDocument(runtime) {
+  const accessoryAction = runtime.platform === "web"
+    ? "tray-option-accessory-tac"
+    : "chart-reference-button";
+  await runtime.action("open TAC family choices", "chart-family-button", {
+    // The popup can publish visible content before its window accepts input.
+    // Opening completes when the accessory is actionable, as with openOption.
+    complete: () => runtime.driver.readAction(accessoryAction),
+  });
+  await runtime.action("open TAC reference document", accessoryAction, {
+    complete: () => runtime.driver.readElement("page:plate"),
+  });
 }
 
 async function otherDocuments(runtime) {

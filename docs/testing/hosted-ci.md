@@ -33,6 +33,37 @@ when a newer push canceled its predecessor. Do not call a repeated application
 timeout an infrastructure flake without examining its retained action/rendering
 evidence. This does not add a second full qualification wait before staging.
 
+## TAC Reference Menu Readiness (November 29)
+
+Scheduled run [46292451067](https://github.com/aerobag/aerobag/actions/runs/46292451067/attempts/1)
+on `c69859e7` failed Android shard `s2` in
+`shared.plate-advisories-and-references`. Opening the TAC family menu completed
+after 912 ms with a visible legend accessory reporting `window-focus:false`.
+The next action exhausted its 3000 ms readiness budget without sending input;
+the failure diagnostic then found the same control with `window-focus:true`.
+ADB, screenshots, logcat and native thread capture remained responsive. The
+main thread was waiting for RenderThread, which was waiting for an emulator
+graphics response during texture creation. That identifies where rendering was
+blocked at capture time, not the underlying cause of the delay.
+
+The journey now completes menu opening only when `readAction` reports the
+accessory ready for input, matching the interactive-content contract of
+`openOption`. Visibility alone does not finish this transition. The existing
+6000 ms opening-response and 3000 ms next-action-readiness budgets are unchanged,
+and each action still sends input once. A controlled regression using the real
+transition runner holds focus for 3500 ms after publishing the visible menu.
+The old code fails with the same reference-document readiness timeout; the fix
+waits in menu opening and succeeds. Both platform boundaries also reject absent,
+disabled, permanently unfocused or too-late controls, lost clicks and wrong-page
+completion without retrying input.
+
+All five assertions in the affected journey pass on real Android and desktop
+Chrome with the failed run's verified applications and fixture. The original
+journey also passed locally, including with the emulator and harness restricted
+to four host CPUs, so those runs do not reproduce or explain the hosted graphics
+delay. This fixes premature menu completion; it does not establish a repair for
+emulator rendering stalls or the separate November 24 device/ADB stall.
+
 ## Flight-Plan Navigation Readiness (November 25)
 
 Scheduled run [45684776998](https://github.com/aerobag/aerobag/actions/runs/45684776998/attempts/1)

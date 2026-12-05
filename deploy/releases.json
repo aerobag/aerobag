@@ -3,7 +3,10 @@
     "tag": "2026-11-18.2"
   },
   "schema_version": 3,
-  "staging": null,
+  "staging": {
+    "client_tag": "2026-11-18.2",
+    "tag": "2026-12-05.1"
+  },
   "sunset": [
     {
       "live_feeds": "share_if_compatible",

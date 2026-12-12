@@ -6059,11 +6059,7 @@ test("Android Back remains idempotent when one dismissal closes nested overlays"
 });
 
 test("Android semantic Back cannot be intercepted by a retained software keyboard", () => {
-  const source = readFileSync(new URL("./semantic-journey-driver.mjs", import.meta.url), "utf8");
-  const method = source.slice(
-    source.lastIndexOf("  async back()"),
-    source.lastIndexOf("  async captureFrame(path)"),
-  );
+  const method = AndroidSemanticJourneyDriver.prototype.back.toString();
   assert.match(method, /software keyboard hidden before Android Back/);
   assert.match(method, /this\.softwareKeyboardShown\(\) \? null : true/);
   assert.ok(method.indexOf("observeUntil") < method.indexOf("this.pressBackCallback()"));

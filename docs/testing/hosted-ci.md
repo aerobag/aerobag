@@ -33,6 +33,31 @@ when a newer push canceled its predecessor. Do not call a repeated application
 timeout an infrastructure flake without examining its retained action/rendering
 evidence. This does not add a second full qualification wait before staging.
 
+## Robolectric SDK Downloads (December 12)
+
+Follow-up [CI run 48936962404](https://github.com/aerobag/aerobag/actions/runs/48936962404)
+on `dbfe7b10` failed 32 Android JVM test classes while fetching
+`android-all-instrumented:14-robolectric-10818077-i7`: Maven Central returned
+HTTP 429. Robolectric's runtime downloader bypassed Gradle's repository cache,
+so the successful local preflight's Maven cache did not reproduce the hosted
+environment.
+
+`prepareRobolectricSdks` now resolves the instrumented SDK jars for API 28 and
+34 as ordinary Gradle dependencies and copies them into the build directory.
+Every unit-test task depends on that preparation and sets
+`robolectric.dependency.dir`, so a missing jar fails locally instead of falling
+back to a network fetch. This follows [Robolectric's local SDK loading guidance](https://robolectric.org/blog/2023/11/11/improving-android-all-downloading/).
+The existing Gradle-download cache includes these artifacts. Keep the pinned
+instrumented versions aligned with Robolectric and the SDKs selected by tests;
+each SDK has a separate configuration to prevent Gradle's version-conflict
+resolution from discarding an older SDK. Cold dependency preparation still
+requires Maven access, like the rest of the Gradle build.
+
+A controlled empty Maven cache and a local repository that always returned 429
+made the old API 28/34 tests fail. After Gradle preparation, all 405 JVM tests
+passed with Gradle offline and the same rejecting repository, without another
+runtime repository request.
+
 ## Startup Layout and Native Rendering Stalls (December 12)
 
 Scheduled run [48920002240](https://github.com/aerobag/aerobag/actions/runs/48920002240)
@@ -71,6 +96,16 @@ pool were also investigated under constrained CPU allocation, without a causal
 reproduction establishing a native fix. Do not report this native failure as
 fixed merely because a subsequent run passes. No backend, deadline, assertion,
 or retry policy was changed.
+
+Investigation also found that the shared runtime's `failure.png` capture ran
+before the suite's thread-first diagnostic collector. A screenshot can wait
+for the renderer and let a transient stall clear before the dump. Android
+failure-frame capture now saves bounded thread evidence to
+`failure.png.threads.txt` before requesting any image; the later `threads.txt`
+cannot overwrite it. Ordinary screenshots do not collect stacks. Controlled
+tests run the real shared failure path with a screenshot that releases the
+modeled stall, and cover dump failure without suppressing the screenshot.
+This repairs diagnostic ordering, not the native rendering stall itself.
 
 Original artifacts, verified application/fixture archives and local comparisons
 are under `/tmp/aerobag-ci-48920002240`. The archived qualification manifest is

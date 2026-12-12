@@ -4,6 +4,7 @@
 
 import org.gradle.api.GradleException
 import org.gradle.api.tasks.Exec
+import org.gradle.api.tasks.Sync
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.time.Instant
@@ -379,6 +380,27 @@ val generateSharedWireTypes by tasks.registering(Exec::class) {
     )
 }
 
+// Robolectric 4.16's instrumented jars for the SDKs used by @Config in our
+// tests. Resolve them through Gradle's repositories/cache before starting the
+// test JVM, instead of letting every test class download from Maven at runtime.
+// Each SDK needs its own configuration: Gradle would otherwise select only the
+// newest version of the same android-all-instrumented module.
+val robolectricSdkConfigurations = mapOf(
+    28 to "9-robolectric-4913185-2-i7",
+    34 to "14-robolectric-10818077-i7",
+).map { (sdk, version) ->
+    configurations.create("robolectricSdk$sdk") {
+        isCanBeConsumed = false
+        isCanBeResolved = true
+        isTransitive = false
+    }.also { dependencies.add(it.name, "org.robolectric:android-all-instrumented:$version") }
+}
+val robolectricSdkDirectory = layout.buildDirectory.dir("robolectric-sdks")
+val prepareRobolectricSdks = tasks.register<Sync>("prepareRobolectricSdks") {
+    from(robolectricSdkConfigurations)
+    into(robolectricSdkDirectory)
+}
+
 android {
     namespace = "org.aerobag.app"
     compileSdk = 35
@@ -445,6 +467,10 @@ android {
     }
     testOptions {
         unitTests.isIncludeAndroidResources = true
+        unitTests.all {
+            it.dependsOn(prepareRobolectricSdks)
+            it.systemProperty("robolectric.dependency.dir", robolectricSdkDirectory.get().asFile.absolutePath)
+        }
     }
     androidResources {
         noCompress += listOf("webp", "png", "db")

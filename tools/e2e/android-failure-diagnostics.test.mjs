@@ -10,6 +10,42 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { androidFailureResult, captureAndroidThreadStacks, captureAndroidFailureDiagnostics, runWithAndroidCleanup } from "./android-harness.mjs";
 import { executeReleaseJourney, persistJourneyResult } from "./release-journey-runtime.mjs";
+import { AndroidSemanticJourneyDriver } from "./semantic-journey-driver.mjs";
+
+test("a shared journey failure captures the blocked owner before its first screenshot", async (t) => {
+  const artifactDir = mkdtempSync(join(tmpdir(), "android-first-failure-"));
+  t.after(() => rmSync(artifactDir, { recursive: true, force: true }));
+  const events = [], files = new Map();
+  let blocked = true;
+  const capture = runInNewContext(`({${AndroidSemanticJourneyDriver.prototype.captureFrame}})`, {
+    writeFileSync: (path, value) => files.set(path, value),
+    captureAndroidThreadStacks: () => { events.push("threads"); return blocked ? "blocked owner" : "idle"; },
+    screencapPng: () => { events.push("screen"); blocked = false; return "png"; },
+  }).captureFrame;
+  const original = new Error("opening traffic choices timed out");
+  await assert.rejects(executeReleaseJourney({
+    journey: { id: "shared.receiver-replay", assertions: [] }, platform: "android", artifactDir,
+    driver: { serial: "emulator-5658", captureFrame: capture },
+  }, async () => { throw original; }), error => error === original);
+  assert.deepEqual(events, ["threads", "screen"]);
+  assert.equal(files.get(join(artifactDir, "failure.png.threads.txt")), "blocked owner");
+  assert.equal(files.get(join(artifactDir, "failure.png")), "png");
+});
+
+test("ordinary screenshots skip thread capture and a failed dump does not suppress the failure image", async () => {
+  const events = [], files = new Map();
+  const capture = runInNewContext(`({${AndroidSemanticJourneyDriver.prototype.captureFrame}})`, {
+    writeFileSync: (path, value) => files.set(path, value),
+    captureAndroidThreadStacks: () => { events.push("threads"); throw new Error("dump timed out"); },
+    screencapPng: () => { events.push("screen"); return "png"; },
+  }).captureFrame.bind({ serial: "emulator-5658" });
+  await capture("normal.png");
+  assert.deepEqual(events, ["screen"]);
+  await capture("failure.png", { failure: true });
+  assert.deepEqual(events, ["screen", "threads", "screen"]);
+  assert.match(files.get("failure.png.threads.txt"), /dump timed out/);
+  assert.equal(files.get("failure.png"), "png");
+});
 
 test("failed device cleanup retains the initiating journey error, result and observation evidence", async (t) => {
   const artifactDir = mkdtempSync(join(tmpdir(), "android-cleanup-failure-"));

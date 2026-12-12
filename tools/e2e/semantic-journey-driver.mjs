@@ -8,6 +8,7 @@ import { ANDROID_TRANSITION_EVIDENCE, rejectObservationOverrides } from "./andro
 import { readFileSync, writeFileSync } from "node:fs";
 import {
   adb, androidImeShown, androidNodeLabel, androidTag, androidResumedActivityFromDumpsys, clickAndroidSemanticNode,
+  captureAndroidThreadStacks,
   displayBoundsFromXml, dumpAndroid, findNode, findNodes, focusAndroidSemanticNode,
   readAndroidScrollSurface, pressKey, rectOfBounds, screencapPng,
   queryAndroidSemanticNodes, scrollAndroidAndAwait, setAndroidSemanticText,
@@ -1575,7 +1576,16 @@ export class AndroidSemanticJourneyDriver extends SemanticJourneyDriver {
     this.pressBackCallback();
   }
 
-  async captureFrame(path) {
+  async captureFrame(path, { failure = false } = {}) {
+    if (failure) {
+      // The shared runtime takes this screenshot before the suite's full
+      // diagnostic collector. Screencap can wait for the stalled renderer;
+      // preserve the owner's stack first, separately from the later dump.
+      let threads;
+      try { threads = captureAndroidThreadStacks(this.serial); }
+      catch (error) { threads = `Thread dump unavailable: ${error.message}\n`; }
+      writeFileSync(`${path}.threads.txt`, threads);
+    }
     writeFileSync(path, screencapPng(this.serial));
     return path;
   }

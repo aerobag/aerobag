@@ -388,7 +388,7 @@ export function createJourneyRuntime({
         }
         try {
           const failureFrame = join(artifactDir, "failure.png");
-          await driver.captureFrame(failureFrame);
+          await driver.captureFrame(failureFrame, { failure: true });
           result.artifacts.push(failureFrame);
         } catch (captureError) {
           result.diagnostics.capture_error = captureError.message;

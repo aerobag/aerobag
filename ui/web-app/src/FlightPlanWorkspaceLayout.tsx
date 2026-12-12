@@ -41,7 +41,9 @@ export class FlightPlanWorkspaceLayout extends Component<Props> {
   };
 
   componentDidMount() {
-    this.measure();
+    // ResizeObserver delivers the initial size after browser layout and before
+    // paint. Reading geometry during mount forces layout of the entire app
+    // inside React's initial commit, even while this page is hidden.
     this.resize = new ResizeObserver(() => {
       if (this.frame.current?.clientHeight !== this.height) { this.finish(); this.measure(); }
     });

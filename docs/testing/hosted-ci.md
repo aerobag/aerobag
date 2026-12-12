@@ -33,6 +33,50 @@ when a newer push canceled its predecessor. Do not call a repeated application
 timeout an infrastructure flake without examining its retained action/rendering
 evidence. This does not add a second full qualification wait before staging.
 
+## Startup Layout and Native Rendering Stalls (December 12)
+
+Scheduled run [48920002240](https://github.com/aerobag/aerobag/actions/runs/48920002240)
+on server `901feef4` qualified retained client `f3d9d8a6`. Chrome-on-Android
+timed out evaluating initial METAR readiness, and Android shard `s2` timed out
+opening the traffic-layer chooser in `shared.receiver-replay`. The preceding
+scheduled runs of the same revision passed; that does not establish reliability.
+
+Chrome's startup trace retained a 3,045 ms renderer task with only 158 ms of
+thread CPU. Its initial React commit included a full-page layout of 1,149 dirty
+objects, taking 1,730 ms wall time and 45 ms CPU. The hidden flight-plan workspace
+measured geometry synchronously in `componentDidMount`, forcing that layout
+inside the commit. Its existing ResizeObserver now supplies the initial
+measurement after browser layout, before paint, as it already does on resize.
+This removes this workspace's forced layout from the initial React commit;
+other components still measure geometry, and emulator scheduling and graphics
+delays remain possible. The component regression fails on the old mount
+and covers initial measurement, resize, clipping to half the available height,
+unmount and remount. Slot-transition tests remain intact.
+
+Focused verification passed all six workspace component tests, all six real
+web workspace assertions, and the real Chrome-on-Android live-feed journey
+(v1, SSE v2, offline/backoff interruption, recovered v3, no current-manifest
+requests). With emulator 37.3.10 and four host CPUs, the initial React function
+took 255 ms before the change and 55 ms after it. This is a local trace
+comparison, not a hosted latency guarantee or a reproduction of the full stall.
+
+The native tap was delivered, but the chooser was not actionable within its
+six-second response budget. Android recorded multi-second frames and popup
+SurfaceSyncGroup timeouts. The later screenshot shows the open chooser; the
+later thread dump finds the main and render threads idle. These captures do
+not identify the exact blocker during the missed deadline. The original APK
+and fixture passed locally with emulator 37.3.10, API 34 AOSP ATD and four host
+CPUs allocated to the emulator. Direct SwiftShader and a bounded shader-worker
+pool were also investigated under constrained CPU allocation, without a causal
+reproduction establishing a native fix. Do not report this native failure as
+fixed merely because a subsequent run passes. No backend, deadline, assertion,
+or retry policy was changed.
+
+Original artifacts, verified application/fixture archives and local comparisons
+are under `/tmp/aerobag-ci-48920002240`. The archived qualification manifest is
+authoritative for the client revision; the run's server SHA alone does not
+identify the APK or browser application being tested.
+
 ## TAC Reference Menu Readiness (November 29)
 
 Scheduled run [46292451067](https://github.com/aerobag/aerobag/actions/runs/46292451067/attempts/1)

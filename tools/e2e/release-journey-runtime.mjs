@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { openInteractiveControl } from "./interactive-control.mjs";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -278,6 +279,10 @@ export function createJourneyRuntime({
       });
     },
 
+    openControl(description, launcherId, target) {
+      return openInteractiveControl(runtime, description, launcherId, target);
+    },
+
     async repeatableAction(description, actionId, contract) {
       if (contract?.ready) {
         throw new Error(
@@ -347,15 +352,16 @@ export function createJourneyRuntime({
       });
     },
 
-    async selectOpenOption(description, launcherId, optionId, complete) {
-      if (typeof complete !== "function") {
+    async selectOpenOption(description, launcherId, optionId, contract) {
+      if (typeof contract?.complete !== "function") {
         throw new Error(`${description} must declare a semantic completion condition`);
       }
       return runtime.transition(description, {
         readinessSamples: 1,
         ready: () => driver.readOption(launcherId, optionId),
         act: (readyElement) => driver.selectOption(launcherId, optionId, readyElement),
-        complete,
+        complete: contract.complete,
+        completionSatisfied: contract.completionSatisfied,
       });
     },
 
@@ -364,14 +370,16 @@ export function createJourneyRuntime({
         throw new Error(`${description} must declare a semantic completion condition`);
       }
       await runtime.openOption(description, launcherId, optionId);
-      return runtime.selectOpenOption(description, launcherId, optionId, contract.complete);
+      return runtime.selectOpenOption(description, launcherId, optionId, contract);
     },
 
     async toggleOption(description, launcherId, optionId, selected) {
       await runtime.openOption(description, launcherId, optionId);
-      return runtime.selectOpenOption(description, launcherId, optionId, async () => {
-        const option = await driver.readOption(launcherId, optionId);
-        return option && semanticOptionSelected(option) === selected ? option : null;
+      return runtime.selectOpenOption(description, launcherId, optionId, {
+        complete: async () => {
+          const option = await driver.readOption(launcherId, optionId);
+          return option && semanticOptionSelected(option) === selected ? option : null;
+        },
       });
     },
 

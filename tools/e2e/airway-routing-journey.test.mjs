@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Aerobag contributors
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { openInteractiveControl } from "./interactive-control.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { releaseJourneyImplementation } from "./release-journey-implementations.mjs";
@@ -51,8 +52,10 @@ function modelRuntime(platform, defect = null) {
     async submit() { rows = input.split(" "); original = [...rows]; },
     async back() { tray = false; },
   };
+  driver.readAction = id => driver.readElement(id);
   const runtime = {
     platform, driver, checks, actions,
+    openControl(...args) { return openInteractiveControl(this, ...args); },
     capability: () => ({ entry: "MEDEA", exit: "YKM", airway: "V4" }),
     async reset() {},
     async openPage(id) {
@@ -73,7 +76,10 @@ function modelRuntime(platform, defect = null) {
       const ready = await contract.ready();
       assert.ok(ready, `${description} is not ready`);
       await contract.act(ready);
-      return this.eventually(description, contract.complete);
+      return this.eventually(description, async () => {
+        const state = await contract.complete();
+        return (contract.completionSatisfied ?? Boolean)(state) ? state : null;
+      });
     },
     async action(description, id, contract) {
       actions.push(id);
@@ -97,7 +103,10 @@ function modelRuntime(platform, defect = null) {
         previous = mode;
         if (defect !== "unchanged-mode") mode = id.slice("airway-routing-control-".length);
       } else throw Error(`unexpected action ${id}`);
-      return this.eventually(description, contract.complete);
+      return this.eventually(description, async () => {
+        const state = await contract.complete();
+        return (contract.completionSatisfied ?? Boolean)(state) ? state : null;
+      });
     },
     check(id, pass) { assert.ok(pass, `${id} failed`); checks.push(id); },
   };

@@ -35,7 +35,7 @@ export async function linkCloudJourneyPeer(driver, { scheduler, onTiming } = {})
   // UI feedback and the provider's network completion have separate owners.
   // Neither a working panel alone nor a silently stalled UI is success.
   await performTransition("cloud journey peer link", {
-    ready: () => driver.readElement("cloud-action-accept_setup_code"),
+    ready: () => driver.readAction("accept_setup_code"),
     act: (readyElement) => driver.performAction("accept_setup_code", readyElement),
     complete: read,
     completionSatisfied: feedback,
@@ -79,10 +79,11 @@ export async function launchCloudJourneyPeer({ url, referenceEpochMs, requestOri
     await page.waitForLoad();
     const transport = new WebSemanticTransport(page, { url });
     const driver = new WebSemanticJourneyDriver(transport);
-    await acceptDisclaimer(createJourneyRuntime({
+    const runtime = createJourneyRuntime({
       journey: { id: "cloud-peer-startup", assertions: [] },
       platform: "web", driver, artifactDir: userDataDir,
-    }), { required: true });
+    });
+    await acceptDisclaimer(runtime, { required: true });
 
     return {
       page,
@@ -119,11 +120,7 @@ export async function launchCloudJourneyPeer({ url, referenceEpochMs, requestOri
 
       async acceptSetupCode(setupCode) {
         await driver.openPage("cloud");
-        await performTransition("cloud journey peer begin setup", {
-          ready: () => driver.readElement("cloud-action-begin_setup"),
-          act: (readyElement) => driver.performAction("begin_setup", readyElement),
-          complete: () => driver.readElement("cloud-setup-code-input"),
-        });
+        await runtime.openControl("cloud journey peer begin setup", "begin_setup", "cloud-setup-code-input");
         await editSemanticText(
           driver,
           "cloud journey peer enter setup code",

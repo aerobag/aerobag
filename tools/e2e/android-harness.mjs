@@ -1196,6 +1196,18 @@ export async function runWithAndroidCleanup(operation, cleanup) {
   }
 }
 
+export function createNativeAndroidResult(id) {
+  return {
+    id,
+    platform: "android",
+    started_at: new Date().toISOString(),
+    steps: [],
+    checks: {},
+    diagnostics: {},
+    artifacts: [],
+  };
+}
+
 export function androidFailureResult(error, fallback) {
   const failed = error.journeyResult ?? error.nativeResult ?? fallback;
   failed.status = "fail";

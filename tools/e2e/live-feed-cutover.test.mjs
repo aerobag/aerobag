@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { performTransition } from "./transition-contract.mjs";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
@@ -146,8 +147,8 @@ test("cutover controls reject unordered transitions and reset provider state bet
   assert.match(await (await f.get(liveFeedPath("current.json"))).text(), /old-1/);
 });
 
-function modeledJourney({ suppressed = false, losePlan = false, reorderPlan = false, loseViewport = false, loseLayers = false, loseNext = false, platform = "web" } = {}) {
-  let phase = "old";
+function modeledJourney({ loseBack = false, suppressed = false, losePlan = false, reorderPlan = false, loseViewport = false, loseLayers = false, loseNext = false, platform = "web" } = {}) {
+  let phase = "old", inspectorOpen = true, clock = 0;
   const marker = () => phase === "next" && !loseNext ? CUTOVER_MARKERS.next :
     phase === "drained" || phase === "next" ? CUTOVER_MARKERS.new : CUTOVER_MARKERS.old;
   const trace = [];
@@ -157,11 +158,17 @@ function modeledJourney({ suppressed = false, losePlan = false, reorderPlan = fa
     reset: async () => { assert.equal(phase, "old", "no mid-cutover reset"); },
     reload: async () => assert.fail("cutover must not reload"), openPage: async () => {},
     action: async (_label, _id, options) => options.complete(),
+    transition: async (description, contract) => (await performTransition(description, {
+      ...contract, scheduler: { now: () => clock, setTimeout, clearTimeout },
+      waitForObservation: async () => { clock += 50; },
+    })).value,
     check: (_id, pass, detail) => assert.ok(pass, detail),
     eventually: async (description, probe) => { const value = await probe(); assert.ok(value, description); return value; },
     driver: {
-      back: async () => {}, captureFrame: async () => {},
-      readModal: async () => ({}), readElement: async () => ({ text: marker() }),
+      back: async () => { if (!loseBack) inspectorOpen = false; }, captureFrame: async () => {},
+      readModal: async () => ({}),
+      readElement: async id => id === "map-selection-tray"
+        ? (inspectorOpen ? { id } : null) : { text: marker() },
       readProjection: async (prefix) => {
         if (prefix === "parity:live-overlay:") {
           const count = suppressed ? 1 : phase === "next" && !loseNext ? 3 : ["drained", "next"].includes(phase) ? 2 : 1;
@@ -218,4 +225,10 @@ for (const platform of ["web", "android"]) {
     test(`cutover ${platform} journey model rejects ${fault}`, () =>
       assert.rejects(modeledJourney({ platform, [fault]: true }), message));
   }
+}
+
+for (const platform of ["web", "android"]) {
+  test(`cutover ${platform} rejects lost Back before starting weather inspection`, async () => {
+    await assert.rejects(modeledJourney({ platform, loseBack: true }), /dismiss cutover airport inspector completed timed out/);
+  });
 }

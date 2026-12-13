@@ -20,6 +20,7 @@ import {
   androidNodeLabel,
   androidJourneyEpochMs,
   androidFailureResult,
+  createNativeAndroidResult as createTestResult,
   androidOfflinePackagesVisible,
   androidRuntimeReadyForJourney,
   androidRuntimeUiVisible,
@@ -187,16 +188,6 @@ function parseArgs(argv) {
   return args;
 }
 
-function createTestResult(id) {
-  return {
-    id,
-    platform: "android",
-    started_at: new Date().toISOString(),
-    steps: [],
-    checks: {},
-    diagnostics: {},
-  };
-}
 
 function recordStep(result, name, detail = undefined) {
   result.steps.push({
@@ -468,6 +459,7 @@ async function activateDestinationLeg(serial, result, route) {
   const driver = nativeSemanticDriver(serial);
   const destination = routeDestination(route);
   const shortDestination = destination.replace(/^K(?=[A-Z]{3}$)/, "");
+  let targetUid = null;
   await nativeTransition(result, `destination row opened ${destination}`, {
     ready: async () => {
       return queryAndroidSemanticNodes(serial, "parity:plan-row:", { prefix: true })
@@ -476,14 +468,21 @@ async function activateDestinationLeg(serial, result, route) {
           return label.includes(destination) || label.includes(shortDestination);
         }) ?? null;
     },
-    act: async (readyNode) => activateAndroidNode(serial, readyNode),
-    complete: () => driver.readElement("plan-row-tray-scrim"),
+    act: async (readyNode) => {
+      targetUid = androidTag(readyNode).slice("parity:plan-row:".length);
+      await activateAndroidNode(serial, readyNode);
+    },
+    complete: () => driver.readAction("activate_leg"),
   });
   await nativeTransition(result, `destination leg activated ${destination}`, {
     ready: () => driver.readAction("activate_leg"),
     act: (readyAction) => driver.performAction("activate_leg", readyAction),
-    complete: async () => (await driver.readProjection("parity:plan-state:"))
-      .find(node => !node.id.includes(":from:none:to:") && !node.id.endsWith(":to:none")),
+    complete: async () => ({
+      menu: await driver.readElement("plan-row-tray-scrim"),
+      guidance: await driver.readProjection("parity:plan-state:"),
+    }),
+    completionSatisfied: state => !state.menu && state.guidance.some(node =>
+      !node.id.includes(":from:none:to:") && node.id.endsWith(`:to:${targetUid}`)),
   });
 }
 
@@ -511,7 +510,7 @@ async function centerChartOnDestination(serial, result, route) {
   );
   let evidence = null;
   await nativeTransition(result, `chart centered on destination ${destination}`, {
-    ready: () => driver.readElement(`chart-search-suggestion-${destination}`),
+    ready: () => driver.readAction(`chart-search-suggestion-${destination}`),
     act: async (readyElement) => driver.performAction(
       `chart-search-suggestion-${destination}`,
       readyElement,
@@ -546,7 +545,7 @@ async function inspectAirportFromChartSearch(serial, result, airportId) {
   );
   let evidence = null;
   await nativeTransition(result, `airport inspector opened for ${airportId}`, {
-    ready: () => driver.readElement(`chart-search-suggestion-${airportId}`),
+    ready: () => driver.readAction(`chart-search-suggestion-${airportId}`),
     act: async (readyElement) => driver.performAction(
       `chart-search-suggestion-${airportId}`,
       readyElement,
@@ -679,7 +678,7 @@ async function ensureBadAutopilotDebugFlag(serial, result) {
   }
   if (section.expanded !== true) {
     await nativeTransition(result, "Debug Diagnostics section opened", {
-      ready: () => driver.readElement(sectionId),
+      ready: () => driver.readAction(sectionId),
       act: (readySection) => driver.performAction(sectionId, readySection),
       complete: () => driver.readElement(sectionId),
       completionSatisfied: section => section?.expanded === true,
@@ -692,7 +691,7 @@ async function ensureBadAutopilotDebugFlag(serial, result) {
   }
   if (checkbox.checked !== true) {
     await nativeTransition(result, "Bad Autopilot debug flag enabled", {
-      ready: () => driver.readElement(toggleId),
+      ready: () => driver.readAction(toggleId),
       act: (readyToggle) => driver.performAction(toggleId, readyToggle),
       complete: () => driver.readElement(toggleId),
       completionSatisfied: checkbox => checkbox?.checked === true,
@@ -862,15 +861,15 @@ function labelContainsWords(label, expected) {
 async function openPlateFromAirportInspector(serial, result, airportId, expectedLabel) {
   await inspectAirportFromChartSearch(serial, result, airportId);
 
-  const platesActionTag = "parity:map-selection-action:plates";
+  const driver = nativeSemanticDriver(serial);
   await nativeTransition(result, `plate folder opened for ${airportId}`, {
-    ready: async () => {
-      const action = queryExactAndroidNode(serial, platesActionTag);
-      return action?.enabled === "true" ? action : null;
+    ready: () => driver.readAction("plates"),
+    act: ready => driver.performAction("plates", ready),
+    complete: async () => {
+      const candidate = queryAndroidSemanticNodes(serial, PLATE_FOLDER_TILE_PREFIX, { prefix: true })
+        .find(node => node.visible === "true" && node.enabled === "true");
+      return candidate ? driver.readAction(androidTag(candidate)) : null;
     },
-    act: async (readyNode) => activateAndroidNode(serial, readyNode),
-    complete: async () => queryAndroidSemanticNodes(serial, PLATE_FOLDER_TILE_PREFIX, { prefix: true }),
-    completionSatisfied: nodes => nodes.some(node => node.visible === "true"),
   });
   recordStep(result, "plate folder opened", airportId);
 
@@ -1085,7 +1084,7 @@ async function openLayersTray(serial, result) {
   )).value;
   if (!visibleState.open) {
     await nativeTransition(result, "Layers tray opened", {
-      ready: () => driver.readElement("layers-button"),
+      ready: () => driver.readAction("layers-button"),
       act: async (readyNode) => driver.performAction("layers-button", readyNode),
       complete: () => queryLayerToggleNode(driver, "terrain_warning"),
       waitForObservation: driver.waitForObservation.bind(driver),

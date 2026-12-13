@@ -1,0 +1,23 @@
+{
+  "48920002240": {
+    "family": "mixed-browser-native-startup",
+    "disposition": "diagnostics",
+    "confidence": "supported",
+    "evidence": ["https://github.com/aerobag/aerobag/actions/runs/48920002240", "https://github.com/aerobag/aerobag/commit/1fc09b07812fe2eaf7821f0bb562ec52d3d88a28"],
+    "notes": "Native transient stall remains unresolved. Earlier stack capture is diagnostic hardening. Browser investigation separately removed a demonstrated forced layout; that does not explain every renderer stall."
+  },
+  "48936962404": {
+    "family": "robolectric-runtime-download",
+    "disposition": "fix",
+    "confidence": "demonstrated",
+    "evidence": ["https://github.com/aerobag/aerobag/actions/runs/48936962404", "https://github.com/aerobag/aerobag/commit/1fc09b07812fe2eaf7821f0bb562ec52d3d88a28"],
+    "notes": "Maven 429 during uncached Robolectric runtime download. Declared Gradle SDK dependencies and offline loading passed the controlled rejecting-repository test. Cold Gradle dependency access remains an external input."
+  },
+  "49050236360": {
+    "family": "android-sdk-provisioning",
+    "disposition": "recovery",
+    "confidence": "unknown",
+    "evidence": ["https://github.com/aerobag/aerobag/actions/runs/49050236360/job/150879387180", "https://github.com/aerobag/aerobag/actions/runs/49050236360/job/150947043851"],
+    "notes": "SDK install exceeded its existing 600-second deadline while last buffered output showed system.img unpacking. Fresh runner recovered. The download/I/O/scheduling cause is unproven."
+  }
+}

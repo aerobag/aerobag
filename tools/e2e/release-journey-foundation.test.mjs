@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { openInteractiveControl } from "./interactive-control.mjs";
 import assert from "node:assert/strict";
 import { androidObservationBackend, rejectObservationOverrides } from "./android-observation-contract.mjs";
 import { EventEmitter } from "node:events";
@@ -157,6 +158,8 @@ test("web tooling resolves dependencies only from an explicit web workspace", ()
 });
 
 function withActionContract(runtime) {
+  runtime.driver.readAction ??= id => runtime.driver.readElement(id);
+  runtime.openControl = (...args) => openInteractiveControl(runtime, ...args);
   runtime.openPage ??= (pageId) => runtime.driver.openPage(pageId);
   runtime.reset ??= () => runtime.driver.reset();
   runtime.resetApplicationData ??= () => runtime.driver.resetApplicationData();
@@ -171,7 +174,10 @@ function withActionContract(runtime) {
   runtime.transition = async (description, contract) => {
     const readyElement = await runtime.eventually(`${description} ready`, contract.ready);
     await contract.act(readyElement);
-    return runtime.eventually(`${description} complete`, contract.complete);
+    return runtime.eventually(`${description} complete`, async () => {
+      const state = await contract.complete();
+      return (contract.completionSatisfied ?? Boolean)(state) ? state : null;
+    });
   };
   runtime.action = async (description, actionId, contract) => {
     return runtime.transition(description, {
@@ -1028,8 +1034,9 @@ test("native plate opening does not click an already-selected exact airport twic
   );
   assert.doesNotMatch(body, /selected in inspector|map-selection-item:airport/);
   assert.match(body, /plate folder opened for \$\{airportId\}/);
-  assert.match(body, /complete: async \(\) => queryAndroidSemanticNodes\(serial, PLATE_FOLDER_TILE_PREFIX, \{ prefix: true \}\)/);
-  assert.match(body, /completionSatisfied: nodes => nodes\.some\(node => node\.visible === "true"\)/);
+  assert.match(body, /queryAndroidSemanticNodes\(serial, PLATE_FOLDER_TILE_PREFIX, \{ prefix: true \}\)/);
+  assert.match(body, /driver\.readAction\(androidTag\(candidate\)\)/);
+  assert.match(body, /ready: \(\) => driver\.readAction\("plates"\)/);
   assert.doesNotMatch(body, /complete:.*plate-folder-button/);
 });
 
@@ -1108,20 +1115,22 @@ test("map selection actions wait through asynchronous inspector materialization"
 });
 
 function boundedObservationRuntime(driver) {
+  driver.readAction ??= id => driver.readElement(id);
   return {
     driver,
+    openControl(...args) { return openInteractiveControl(this, ...args); },
     async eventually(description, probe) {
       return (await observeUntil(description, probe, { timeoutMs: 40, intervalMs: 1 })).value;
     },
-    transition(description, contract) {
-      return performTransition(description, {
+    async transition(description, contract) {
+      return (await performTransition(description, {
         ...contract,
         readyTimeoutMs: 40,
         responseTimeoutMs: 40,
         intervalMs: 1,
         readinessSamples: 1,
         completionSamples: 1,
-      });
+      })).value;
     },
     action(description, id, contract) {
       return this.transition(description, {
@@ -1346,7 +1355,9 @@ test("tray selection confirms and closes a target that materializes selected", a
   const option = { id: "parity:tray-option:KPAE", text: "KPAE", enabled: true };
   const runtime = {
     platform: "android",
+    openControl(...args) { return openInteractiveControl(this, ...args); },
     driver: {
+      async readAction() { return optionsOpen ? option : null; },
       async readElement(id) {
         assert.equal(id, "plate-airport-button");
         return { text: targetSelected ? "KPAE" : "SELECT AIRPORT" };
@@ -1403,7 +1414,9 @@ test("selected tray options retain option identity instead of returning launcher
   const option = { id: "parity:tray-option:chart-reference:tac:legend:seattle", text: "SEATTLE TAC LEGEND" };
   const runtime = {
     platform: "android",
+    openControl(...args) { return openInteractiveControl(this, ...args); },
     driver: {
+      async readAction() { return optionsOpen ? option : null; },
       async readElement(id) {
         if (id === "plate-folder-button") return { selected: false, checked: false };
         assert.equal(id, "plate-chart-button");
@@ -1482,7 +1495,9 @@ for (const platform of ["web", "android"]) {
         const tile = { id: `${tilePrefix}${chartId}`, text: label };
         const runtime = {
           platform,
+          openControl(...args) { return openInteractiveControl(this, ...args); },
           driver: {
+            async readAction() { return optionsOpen ? option : null; },
             async readElement(id) {
               if (id === "plate-chart-button") return { text: selected ? label : "PREVIOUS CHART" };
               throw new Error(`unexpected element ${id}`);
@@ -1830,7 +1845,7 @@ test("journey structure audit requires action completion contracts", () => {
 test("journey structure audit rejects custom semantic-action readiness", () => {
   const source = `
     async function broken(runtime) {
-      await runtime.action("open row", "plan-row:123", {
+      await runtime.action("open row", "test-action", {
         ready: () => runtime.driver.findProjectionMatching("row:", "KSEA"),
         complete: () => runtime.driver.readElement("row-tray"),
       });
@@ -2689,7 +2704,7 @@ test("procedure replacement waits for the picker transaction before reopening it
         return null;
       },
       async readAction(id) {
-        return { test_id: id, enabled: true };
+        return { test_id: id.replace(/^plan-procedure-transition:/, "plan-procedure-transition-"), enabled: true };
       },
       async readProjection(prefix) {
         if (prefix === "parity:plan-procedure:") {
@@ -3200,7 +3215,8 @@ test("mandatory disclaimer response and application startup use separate budgets
   assert.match(implementation, /import \{ acceptDisclaimer, readGuidedTourPanel, readStartupState, startupState \} from "\.\/first-use-startup\.mjs"/);
   const peer = readFileSync(new URL("./cloud-journey-peer.mjs", import.meta.url), "utf8");
   assert.match(peer, /import \{ acceptDisclaimer \} from "\.\/first-use-startup\.mjs"/);
-  assert.match(peer, /await acceptDisclaimer\(createJourneyRuntime/);
+  assert.match(peer, /const runtime = createJourneyRuntime\(/);
+  assert.match(peer, /await acceptDisclaimer\(runtime, \{ required: true \}/);
 });
 
 test("Android app restart observes a stable process node without dumping the UI", () => {
@@ -3667,6 +3683,7 @@ test("Android plate first-open journey uses exact projections for semantic rende
   // Folder population is asynchronous; its rendered indexed tiles, not its
   // toolbar button or a hierarchy dump, are the destination readiness.
   assert.match(plateOpen, /queryAndroidSemanticNodes\(serial, PLATE_FOLDER_TILE_PREFIX, \{ prefix: true \}\)/);
+  assert.match(plateOpen, /driver\.readAction\(androidTag\(candidate\)\)/);
 });
 
 test("Android plate raster qualification isolates the Google ATD image from GNSS", () => {
@@ -5931,6 +5948,7 @@ for (const [label, fixedEntry, expectedFailure] of [
     const reveals = [];
     const row = { id: "parity:plan-row:entry", text: "MEDEA" };
     const runtime = {
+      async openControl() {},
       platform: "android",
       capability: (path) => path === "airway"
         ? { airway: "V4", entry: "MEDEA", exit: "YKM" }
@@ -5979,6 +5997,7 @@ for (const platform of ["android", "web"]) {
     const reachedAssertion = new Error("airway insertion completed; stop focused test");
     const row = label => ({ id: `parity:plan-row:${label}`, text: label });
     const runtime = {
+      async openControl() {},
       platform,
       capability: path => path === "airway" ? { airway: "V4", entry: "MEDEA", exit: "YKM" } : {},
       result: { diagnostics: {} },

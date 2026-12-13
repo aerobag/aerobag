@@ -30,6 +30,8 @@ for (const platform of ["web", "android"]) {
           return visible ? { test_id: id, enabled: true, actionable: true } : null;
         },
         async readAction(id) {
+          if (id === "plan-row-action:remove_procedure") return tray
+            ? { test_id: id, enabled: true, actionable: true } : null;
           assert.equal(id, "plan-row:arrival");
           return visible ? { test_id: id, enabled: true, actionable: true } : null;
         },

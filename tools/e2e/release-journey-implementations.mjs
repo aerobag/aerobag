@@ -778,11 +778,10 @@ async function appendRoute(runtime, route) {
   });
 }
 
-async function openPlanRow(runtime, label) {
+async function openPlanRow(runtime, label, actionId = "remove") {
   const row = await findPlanRow(runtime, label);
-  await runtime.action(`open flight-plan row ${label}`, `plan-row:${planRowUid(row)}`, {
-    complete: () => runtime.driver.readElement("plan-row-tray-scrim"),
-  });
+  await runtime.openControl(`open flight-plan row ${label}`, `plan-row:${planRowUid(row)}`,
+    `plan-row-action:${actionId}`);
   return row;
 }
 
@@ -801,19 +800,14 @@ function procedureRowUid(entry) {
   return id.slice(offset + marker.length);
 }
 
-export async function openProcedureRow(runtime, procedureId) {
+export async function openProcedureRow(runtime, procedureId, actionId = "remove_procedure") {
   const row = await findProcedureRow(runtime, procedureId);
   const uid = procedureRowUid(row);
   await revealRequiredElement(runtime,
     runtime.platform === "web" ? `plan-row-${uid}` : `plan-row:${uid}`,
     `flight-plan procedure ${procedureId}`);
-  await runtime.action(
-    `open flight-plan procedure ${procedureId}`,
-    `plan-row:${uid}`,
-    {
-      complete: () => runtime.driver.readElement("plan-row-tray-scrim"),
-    },
-  );
+  await runtime.openControl(`open flight-plan procedure ${procedureId}`, `plan-row:${uid}`,
+    `plan-row-action:${actionId}`);
   return row;
 }
 
@@ -828,8 +822,16 @@ export async function dismissPlanRowTray(runtime) {
 }
 
 export async function planAction(runtime, label, actionId, { observeResult = null } = {}) {
-  const row = await openPlanRow(runtime, label);
-  const activatedRowUid = actionId === "activate_leg" ? planRowUid(row) : null;
+  // Capture the ordered plan before opening its action menu. Web's broad row
+  // projection also includes menu controls while that menu is mounted.
+  const beforeRows = ["remove", "remove_all_above"].includes(actionId) ? await planRows(runtime) : null;
+  const row = await openPlanRow(runtime, label, actionId);
+  const activatedRowUid = ["activate_leg", "direct_to"].includes(actionId) ? planRowUid(row) : null;
+  const rowIndex = beforeRows?.findIndex(entry => entry.text.split(/\s+/).includes(label));
+  if (beforeRows && rowIndex < 0) throw new Error(`${label} missing before ${actionId}`);
+  const expectedRows = !beforeRows ? null : actionId === "remove"
+    ? beforeRows.filter((_, index) => index !== rowIndex).map(entry => entry.text)
+    : beforeRows.slice(rowIndex + 1).map(entry => entry.text);
   let completion = null;
   const trayStaysOpen = ["move_up", "move_down"].includes(actionId);
   const trayCloses = [
@@ -845,29 +847,33 @@ export async function planAction(runtime, label, actionId, { observeResult = nul
         // The menu can disappear before the updated guidance is rendered.
         // Its closure alone must not release the next navigation action.
         if (activatedRowUid) return { open, guidance: await planGuidance(runtime) };
+        if (expectedRows) return { open, rows: (await planRows(runtime)).map(entry => entry.text) };
         if (open !== trayStaysOpen) return null;
         if (!trayStaysOpen) return { open };
         return observeResult();
       },
       ...(activatedRowUid ? {
         completionSatisfied: state => !state.open && state.guidance?.toUid === activatedRowUid,
+      } : expectedRows ? {
+        completionSatisfied: state => !state.open && JSON.stringify(state.rows) === JSON.stringify(expectedRows),
       } : {}),
     });
   } else {
-    const completionByAction = {
-      insert_before: () => runtime.driver.readElement("plan-insert-airport-input"),
-      insert_after: () => runtime.driver.readElement("plan-insert-airport-input"),
-      add_airway: async () =>
-        (await runtime.driver.readProjection("parity:plan-airway-suggestion:"))[0] ?? null,
-      select_departure: () => runtime.driver.readElement("plan-procedure-picker"),
-      select_arrival: () => runtime.driver.readElement("plan-procedure-picker"),
-      select_approach: () => runtime.driver.readElement("plan-procedure-picker"),
+    const targetByAction = {
+      insert_before: "plan-insert-airport-input",
+      insert_after: "plan-insert-airport-input",
+      add_airway: async () => {
+        const entry = (await runtime.driver.readProjection("parity:plan-airway-suggestion:"))
+          .find(entry => entry.enabled !== false);
+        return entry ? projectionId(entry) : null;
+      },
+      select_departure: () => firstProcedureControl(runtime),
+      select_arrival: () => firstProcedureControl(runtime),
+      select_approach: () => firstProcedureControl(runtime),
     };
-    const complete = completionByAction[actionId];
-    if (!complete) throw new Error(`plan action ${actionId} has no semantic completion contract`);
-    await runtime.action(`${actionId} ${label}`, `plan-row-action:${actionId}`, {
-      complete: complete,
-    });
+    const target = targetByAction[actionId];
+    if (!target) throw new Error(`plan action ${actionId} has no semantic completion contract`);
+    await runtime.openControl(`${actionId} ${label}`, `plan-row-action:${actionId}`, target);
   }
   if (trayStaysOpen) {
     await dismissPlanRowTray(runtime);
@@ -1068,12 +1074,7 @@ async function flightPlanEditAndNavigate(runtime) {
   await enableDeterministicOwnship(runtime);
   await runtime.openPage("flight_plan");
 
-  const beforeDirectTo = await planState(runtime);
   await planAction(runtime, "KPLU", "direct_to");
-  await runtime.eventually("direct-to KPLU applied", async () => {
-    const state = await planState(runtime);
-    return state && state !== beforeDirectTo ? state : null;
-  });
   // Bad Autopilot supplied the position needed to construct Direct-To, but it
   // must not keep auto-sequencing while this journey exercises manual controls.
   await selectStationaryPlanPreview(runtime);
@@ -1192,12 +1193,18 @@ async function selectClosingTrayOption(runtime, description, actionId, {
   return result.launcher;
 }
 
+async function openTrayControl(runtime, description, launcherId) {
+  return runtime.openControl(description, launcherId, async () => {
+    const option = (await visibleTrayOptions(runtime))
+      .find(entry => entry.enabled !== false);
+    return option ? `tray-option:${trayOptionId(option)}` : null;
+  });
+}
+
 export async function selectTrayOptionMatching(runtime, launcherId, needle) {
   const projection = runtime.platform === "web" ? "tray-option-" : "parity:tray-option:";
   if ((await visibleTrayOptions(runtime)).length === 0) {
-    await runtime.action(`open ${launcherId} options`, launcherId, {
-      complete: async () => (await visibleTrayOptions(runtime))[0] ?? null,
-    });
+    await openTrayControl(runtime, `open ${launcherId} options`, launcherId);
   }
   const entry = await runtime.revealProjectionMatching(
     projection, needle, `${launcherId} option ${needle}`,
@@ -1241,6 +1248,12 @@ async function ensurePlateDocumentOpen(runtime, entry) {
   }
 }
 
+async function firstProcedureControl(runtime) {
+  const entry = (await runtime.driver.readProjection("parity:plan-procedure:"))
+    .find(entry => entry.enabled !== false);
+  return entry ? `plan-procedure:${procedureChoiceId(entry)}` : null;
+}
+
 function procedureChoiceId(entry) {
   return projectionId(entry)
     .replace(/^parity:plan-procedure:/, "")
@@ -1261,18 +1274,12 @@ export async function selectProcedure(runtime, {
     const entries = await runtime.driver.readProjection("parity:plan-procedure:");
     return entries.find((entry) => procedureChoiceId(entry) === procedureId) ?? null;
   }, E2E_TIMING.localReadyMs);
-  const choice = await runtime.action(
-    `select ${procedureId} procedure`,
-    `plan-procedure:${procedureId}`,
-    {
-      complete: async () => {
-        const entries = await runtime.driver.readProjection("parity:plan-procedure-transition:");
-        if (transition) {
-          return entries.find((entry) =>
-            procedureTransitionId(entry).split(":")[0] === transition && entry.enabled !== false) ?? null;
-        }
-        return entries.find((entry) => entry.enabled !== false) ?? null;
-      },
+  const choice = await runtime.openControl(
+    `select ${procedureId} procedure`, `plan-procedure:${procedureId}`, async () => {
+      const entries = await runtime.driver.readProjection("parity:plan-procedure-transition:");
+      const entry = entries.find(entry => entry.enabled !== false &&
+        (!transition || procedureTransitionId(entry).split(":")[0] === transition));
+      return entry ? `plan-procedure-transition:${procedureTransitionId(entry)}` : null;
     },
   );
   const selectedTransitionId = procedureTransitionId(choice);
@@ -1280,8 +1287,11 @@ export async function selectProcedure(runtime, {
     `select ${procedureId} transition ${selectedTransitionId}`,
     `plan-procedure-transition:${selectedTransitionId}`,
     {
-      complete: async () =>
-        (await runtime.driver.readElement("plan-procedure-picker")) === null,
+      complete: async () => ({
+        picker: await runtime.driver.readElement("plan-procedure-picker"),
+        rows: await runtime.driver.readProjection(`parity:plan-procedure-row:${procedureId}:uid:`),
+      }),
+      completionSatisfied: state => !state.picker && state.rows.length === 1,
     },
   );
   return findProcedureRow(runtime, procedureId);
@@ -1298,7 +1308,7 @@ async function assertProcedurePainted(runtime, assertionId) {
 }
 
 async function assertProcedureShowPlate(runtime, procedureId, assertionId, expectedLabel = procedureId) {
-  await openProcedureRow(runtime, procedureId);
+  await openProcedureRow(runtime, procedureId, "show_plate");
   const plate = await runtime.action(`show plate for ${procedureId}`, "plan-row-action:show_plate", {
     complete: () => runtime.driver.readElement("page:plate"),
   });
@@ -1312,17 +1322,15 @@ async function assertProcedureShowPlate(runtime, procedureId, assertionId, expec
 async function removeProcedure(runtime, procedureId, assertionId) {
   await runtime.openPage("flight_plan");
   await openProcedureRow(runtime, procedureId);
-  const beforeRevision = await runtime.driver.readSessionRevision();
   await runtime.action(`remove procedure ${procedureId}`, "plan-row-action:remove_procedure", {
     complete: async () => {
       const tray = await runtime.driver.readElement("plan-row-tray-scrim");
-      const revision = await runtime.driver.readSessionRevision();
-      return !tray && revision > beforeRevision ? { revision } : null;
+      const rows = await runtime.driver.readProjection(`parity:plan-procedure-row:${procedureId}:uid:`);
+      return { tray, rows };
     },
+    completionSatisfied: state => !state.tray && state.rows.length === 0,
   });
-  const removed = await runtime.eventually(`procedure ${procedureId} removed`, async () =>
-    (await runtime.driver.readProjection(`parity:plan-procedure-row:${procedureId}:uid:`)).length === 0);
-  runtime.check(assertionId, removed);
+  runtime.check(assertionId, true);
 }
 
 async function procedureDeparture(runtime) {
@@ -1410,12 +1418,7 @@ async function procedureApproach(runtime) {
   await runtime.openPage("charts");
   await selectTrayOptionMatching(runtime, "plate-airport-button", approach.airport_id);
   await selectTrayOptionMatching(runtime, "plate-chart-button", "ILS OR LOC 32R");
-  const load = await runtime.action("open plate load choices", "plate-load-button", {
-    complete: async () => {
-      const entries = await runtime.driver.readProjection(runtime.platform === "web" ? "tray-option-" : "parity:tray-option:");
-      return entries.find((entry) => entry.enabled !== false) ?? null;
-    },
-  });
+  const load = await openTrayControl(runtime, "open plate load choices", "plate-load-button");
   await runtime.action("load procedure from plate", `tray-option:${trayOptionId(load)}`, {
     complete: async () => {
       const entries = await runtime.driver.readProjection(runtime.platform === "web" ? "tray-option-" : "parity:tray-option:");
@@ -1497,14 +1500,7 @@ async function plateOperate(runtime) {
   });
   runtime.check("plate.named-selection", Boolean(selected), selected.text);
 
-  const folderTile = await runtime.action("open plate folder", "plate-folder-button", {
-    complete: async () => {
-      const entries = await runtime.driver.readProjection(runtime.platform === "web"
-        ? "plate-folder-tile:"
-        : "parity:plate-folder-tile:");
-      return entries.find((entry) => projectionId(entry).endsWith(chartId)) ?? null;
-    },
-  });
+  const folderTile = await runtime.openControl("open plate folder", "plate-folder-button", `plate-folder-tile:${chartId}`);
   runtime.check("plate.folder", Boolean(folderTile), projectionId(folderTile));
   await runtime.action("return to selected plate", `plate-folder-tile:${chartId}`, {
     complete: async () => {
@@ -1537,12 +1533,7 @@ async function plateOperate(runtime) {
   const zoom = await gesturePlate(runtime, "zoom georeferenced plate", chartId, { zoom: -360 });
   runtime.check("plate.zoom", Boolean(zoom), JSON.stringify(zoom));
 
-  const loadOption = await runtime.action("open plate procedure load choices", "plate-load-button", {
-    complete: async () => {
-      const entries = await runtime.driver.readProjection(runtime.platform === "web" ? "tray-option-" : "parity:tray-option:");
-      return entries.find((entry) => entry.enabled !== false) ?? null;
-    },
-  });
+  const loadOption = await openTrayControl(runtime, "open plate procedure load choices", "plate-load-button");
   await runtime.action("load selected plate procedure", `tray-option:${trayOptionId(loadOption)}`, {
     complete: async () => {
       const options = await runtime.driver.readProjection(
@@ -1563,14 +1554,7 @@ async function plateOperate(runtime) {
   const multiScroll = await gesturePlate(runtime, "scroll multi-page plate", multiId, { pan: { x: 0, y: -600 } });
   runtime.check("plate.first-last-page", Boolean(multiScroll), JSON.stringify({ multiZoom, multiScroll }));
 
-  await runtime.action("open multi-page plate folder", "plate-folder-button", {
-    complete: async () => {
-      const entries = await runtime.driver.readProjection(runtime.platform === "web"
-        ? "plate-folder-tile:"
-        : "parity:plate-folder-tile:");
-      return entries.find((entry) => projectionId(entry).endsWith(multiId)) ?? null;
-    },
-  });
+  await runtime.openControl("open multi-page plate folder", "plate-folder-button", `plate-folder-tile:${multiId}`);
   const returned = await runtime.action("return to multi-page plate", `plate-folder-tile:${multiId}`, {
     complete: async () => {
       const control = await runtime.driver.readElement("plate-chart-button");
@@ -1689,12 +1673,8 @@ export async function openTacReferenceDocument(runtime) {
   const accessoryAction = runtime.platform === "web"
     ? "tray-option-accessory-tac"
     : "chart-reference-button";
-  await runtime.action("open TAC family choices", "chart-family-button", {
-    // The popup can publish visible content before its window accepts input.
-    // Opening completes when the accessory is actionable, as with openOption.
-    complete: () => runtime.driver.readAction(accessoryAction),
-  });
-  await runtime.action("open TAC reference document", accessoryAction, {
+  await runtime.openControl("open TAC family choices", "chart-family-button", accessoryAction);
+  return runtime.action("open TAC reference document", accessoryAction, {
     complete: () => runtime.driver.readElement("page:plate"),
   });
 }
@@ -2354,16 +2334,8 @@ async function mapModesAndOverlays(runtime) {
   await runtime.openPage("map");
   await ensureMapFamily(runtime, "tac", "select TAC raster family");
   await dismissTrayOptions(runtime, "dismiss TAC raster family choices");
-  const referenceAction = runtime.platform === "web"
-    ? "tray-option-accessory-tac"
-    : "chart-reference-button";
-  const reference = await runtime.action("open TAC chart reference choices", "chart-family-button", {
-    complete: () => runtime.driver.readElement(referenceAction),
-  });
-  const plate = reference ? await runtime.action("open TAC chart reference", referenceAction, {
-    complete: () => runtime.driver.readElement("page:plate"),
-  }) : null;
-  runtime.check("map.chart-reference", Boolean(reference && plate));
+  const plate = await openTacReferenceDocument(runtime);
+  runtime.check("map.chart-reference", Boolean(plate));
 }
 
 export async function openAndDismissDataStatus(runtime) {
@@ -2601,7 +2573,7 @@ async function inspectorDetails(runtime) {
   runtime.check("inspector.terrain-async", Boolean(terrain), terrain?.text);
   await dismissMapSelectionIfPresent(runtime, "dismiss SPOT inspector");
   await runtime.openPage("flight_plan");
-  await openPlanRow(runtime, "KSEA");
+  await openPlanRow(runtime, "KSEA", "waypoint_info");
   const unavailableMoveUp = await runtime.driver.readElement(runtime.platform === "web"
     ? "plan-row-action-move_up"
     : "plan-row-action:move_up");
@@ -2617,14 +2589,14 @@ async function inspectorDetails(runtime) {
   runtime.check("plan.row-waypoint-info-opens", Boolean(planInfo));
   await closeMapDetail(runtime, "airport-info-modal:KSEA");
 
-  await openPlanRow(runtime, "KSEA");
+  await openPlanRow(runtime, "KSEA", "weather");
   const planWeather = await runtime.action("open flight-plan weather", "plan-row-action:weather", {
     complete: () => runtime.driver.readModal("weather-detail-modal"),
   });
   runtime.check("plan.row-weather-opens", Boolean(planWeather));
   await closeMapDetail(runtime, "weather-detail-modal");
 
-  await openPlanRow(runtime, "KSEA");
+  await openPlanRow(runtime, "KSEA", "plates");
   const planPlates = await runtime.action("open flight-plan airport plates", "plan-row-action:plates", {
     complete: () => runtime.driver.readElement("page:plate"),
   });
@@ -2799,7 +2771,7 @@ async function flightPlanFindRoute(runtime) {
     await runtime.driver.readElement(control(name)),
   );
   const openEditor = async () => {
-    await openPlanRow(runtime, airway.entry);
+    await openPlanRow(runtime, airway.entry, "find_route");
     return runtime.action("find published airway route", "plan-row-action:find_route", {
       complete: async () => {
         const draft = await summary();
@@ -2877,12 +2849,12 @@ export async function chooseDifferentAltitudeOption(runtime, controlId) {
   const optionsProjection = runtime.platform === "web"
     ? "tray-option-"
     : `parity:altitude-planner-option:${controlId}:`;
-  const options = await runtime.action(`open ${controlId} choices`, launcherId, {
-    complete: () => runtime.driver.readProjection(optionsProjection),
-    completionSatisfied: (entries) => entries.length > 0,
+  const option = await runtime.openControl(`open ${controlId} choices`, launcherId, async () => {
+    const entries = await runtime.driver.readProjection(optionsProjection);
+    const choice = entries.find(entry => entry.enabled !== false && !semanticOptionSelected(entry));
+    return choice ? (runtime.platform === "web"
+      ? `tray-option:${trayOptionId(choice)}` : projectionId(choice)) : null;
   });
-  const option = options.find((entry) => entry.enabled !== false && !semanticOptionSelected(entry));
-  if (!option) throw new Error(`${controlId} has no enabled alternate choice`);
   const after = await selectClosingTrayOption(runtime,
     `${controlId} selection changed`, runtime.platform === "web"
       ? `tray-option:${trayOptionId(option)}` : projectionId(option), {
@@ -3053,13 +3025,12 @@ async function altitudePlanner(runtime) {
 }
 
 async function selectReplaySource(runtime) {
-  const option = await runtime.action("open ownship source choices", "ownship-source-button", {
-    complete: async () => {
-      const entries = await runtime.driver.readProjection(runtime.platform === "web"
-        ? "tray-option-"
-        : "parity:ownship-source:");
-      return entries.find((entry) => /REPLAY/i.test(entry.text ?? "")) ?? null;
-    },
+  const option = await runtime.openControl("open ownship source choices", "ownship-source-button", async () => {
+    const entries = await runtime.driver.readProjection(runtime.platform === "web"
+      ? "tray-option-" : "parity:ownship-source:");
+    const replay = entries.find(entry => /REPLAY/i.test(entry.text ?? ""));
+    return replay ? (runtime.platform === "web"
+      ? `tray-option:${trayOptionId(replay)}` : projectionId(replay)) : null;
   });
   const actionId = runtime.platform === "web"
     ? `tray-option:${trayOptionId(option)}`
@@ -3318,9 +3289,7 @@ async function receiverReplay(runtime) {
   await seek(18);
   const traffic = await runtime.observe("receiver traffic painted by default", trafficCount, (count) => count > 0);
   runtime.check("receiver.traffic-default", traffic > 0);
-  await runtime.action("open hidden radar source tray", "flight-data-cell:nexrad_age", {
-    complete: () => runtime.driver.readElement("nexrad_age-receiver"),
-  });
+  await runtime.openControl("open hidden radar source tray", "flight-data-cell:nexrad_age", "nexrad_age-receiver");
   await runtime.action("select receiver radar", "nexrad_age-receiver", {
     complete: () => runtime.driver.readElement("nexrad_age-receiver"),
     completionSatisfied: selectedSemantic,
@@ -3340,13 +3309,11 @@ async function receiverReplay(runtime) {
   // physically before opening the next editor; late-result exclusion is tested
   // with controlled completions in core and the platform request owner.
   await dismissMapSelectionIfPresent(runtime, "dismiss inspector during receiver playback");
-  await runtime.action("open radar options during playback", "flight-data-cell:nexrad_age", {
-    complete: async () => ({
-      editor: await runtime.driver.readElement("nexrad_age-receiver"),
-      inspector: await runtime.driver.readElement("map-selection-tray"),
-    }),
-    completionSatisfied: ({ editor, inspector }) => Boolean(editor) && !inspector,
-  });
+  await runtime.openControl("open radar options during playback", "flight-data-cell:nexrad_age",
+    "nexrad_age-receiver");
+  if (await runtime.driver.readElement("map-selection-tray")) {
+    throw new Error("radar options reopened the dismissed inspector");
+  }
   await runtime.transition("dismiss radar options during playback", {
     ready: () => runtime.driver.readElement("nexrad_age-receiver"),
     act: () => runtime.driver.back(),
@@ -3382,9 +3349,7 @@ async function receiverReplay(runtime) {
 
 export async function setNexradAnimationHeld(runtime, held) {
   const choice = held ? "nexrad_age-latest" : "nexrad_age-animate";
-  await runtime.action("open NEXRAD source and animation tray", "flight-data-cell:nexrad_age", {
-    complete: () => runtime.driver.readElement(choice),
-  });
+  await runtime.openControl("open NEXRAD source and animation tray", "flight-data-cell:nexrad_age", choice);
   const result = await runtime.action(held ? "hold latest NEXRAD frame" : "resume NEXRAD animation", choice, {
     complete: async () => {
       // Animation itself visits the newest frame. Prove the core-owned mode
@@ -3535,9 +3500,7 @@ async function tfrMapDetail(runtime) {
     () => runtime.driver.readElement(tfrItemId),
     E2E_TIMING.localReadyMs,
   );
-  await runtime.action("open TFR item actions", tfrItemId, {
-    complete: () => runtime.driver.readAction("tfr_text"),
-  });
+  await runtime.openControl("open TFR item actions", tfrItemId, "tfr_text");
   await runtime.action("open TFR text detail", "tfr_text", {
     complete: () => runtime.driver.readModal("map-selection-detail-modal:TFR"),
   });

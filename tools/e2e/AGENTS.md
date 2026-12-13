@@ -55,6 +55,11 @@ shared drivers, and the platform code that supplies their readiness evidence.
 
 ## Separate readiness, input delivery, and semantic completion
 
+- Open interactive menus with `runtime.openControl` (control identity) or
+  `runtime.openOption` (choice identity), not a visibility predicate. Consumer
+  discovery and the caller inventory in `journey-structure-audit.mjs` run in
+  cheap preflight; new helpers must join the audited set. See the
+  [December audit](../../docs/testing/ci-interaction-audit-2026-12.md).
 - Use [runtime transitions](release-journey-runtime.mjs): read readiness,
   perform one action with that evidence, then observe its specific result.
   Observation readers and acceptance predicates must remain read-only.

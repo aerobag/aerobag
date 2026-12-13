@@ -8,7 +8,7 @@ import { runInNewContext } from "node:vm";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { androidFailureResult, captureAndroidThreadStacks, captureAndroidFailureDiagnostics, runWithAndroidCleanup } from "./android-harness.mjs";
+import { createNativeAndroidResult, androidFailureResult, captureAndroidThreadStacks, captureAndroidFailureDiagnostics, runWithAndroidCleanup } from "./android-harness.mjs";
 import { executeReleaseJourney, persistJourneyResult } from "./release-journey-runtime.mjs";
 import { AndroidSemanticJourneyDriver } from "./semantic-journey-driver.mjs";
 
@@ -186,4 +186,17 @@ test("browser failure capture does not query a native semantic driver that was n
   assert.equal(files.has("/evidence/semantic-driver.json"), false);
   assert.equal(files.has("/evidence/ui.xml"), false);
   assert.equal(files.has("/evidence/diagnostic-errors.txt"), false);
+});
+
+test("native failure keeps its original error when attaching captured artifacts", () => {
+  const original = new Error("rotation fixture is unavailable");
+  const native = createNativeAndroidResult("android.rotation-session-retention-regression");
+  native.steps.push({ name: "rotations completed", status: "ok" });
+  const failed = androidFailureResult(original, native);
+  failed.artifacts.push("first-threads.txt", "failure.png");
+  assert.equal(failed.error, original.message);
+  assert.equal(failed.status, "fail");
+  assert.equal(failed.steps.length, 1);
+  assert.deepEqual(failed.artifacts, ["first-threads.txt", "failure.png"]);
+  assert.equal(JSON.parse(JSON.stringify(failed)).error, original.message);
 });

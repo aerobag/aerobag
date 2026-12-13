@@ -160,7 +160,8 @@ for (const platform of ["web", "android"]) {
       test(`${platform} ${controlId}: ${selectionTiming} still chooses and closes`, async (t) => {
         const model = selectionModel(t, platform, launcherId, { controlId, selectionTiming });
         const result = await chooseDifferentAltitudeOption(model.runtime, controlId);
-        assert.equal(result.option, model.entry);
+        assert.equal(result.option.id, model.entry.id);
+        assert.equal(result.option.text, model.entry.text);
         assert.equal(model.open, false);
         assert.deepEqual(model.actions, [launcherId, model.optionActionId]);
       });

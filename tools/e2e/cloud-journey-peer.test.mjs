@@ -34,6 +34,10 @@ function controlledLink({ feedback = true, verifyAfterMs = 8_000, failure = fals
     clearTimeout: (id) => timers.delete(id),
   };
   const driver = {
+    readAction(id) {
+      assert.equal(id, "accept_setup_code");
+      return this.readElement("cloud-action-accept_setup_code");
+    },
     readElement(id) {
       if (id === "cloud-action-accept_setup_code") return { enabled: true };
       if (clickedAt === null) return null;

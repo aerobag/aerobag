@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -17,6 +17,9 @@ export { webWorkspaceDirectory };
 
 export const AUDITED_JOURNEY_FILES = Object.freeze([
   "tools/e2e/release-journey-implementations.mjs",
+  "tools/e2e/interactive-control.mjs",
+  "tools/e2e/first-use-startup.mjs",
+  "tools/e2e/live-feed-cutover-journey.mjs",
   "tools/e2e/plate-gestures.mjs",
   "tools/e2e/scroll-search.mjs",
   "tools/e2e/cloud-journey-peer.mjs",
@@ -54,6 +57,13 @@ const MUTATING_DRIVER_METHODS = new Set([
 ]);
 
 const MUTATING_FUNCTIONS = new Set([
+  "openInteractiveControl",
+  "gesturePlate",
+  "liveFeedProviderCutover",
+  "editSemanticText",
+  "navigateSemanticPage",
+  "inspectSemanticMap",
+  "linkCloudJourneyPeer",
   "activateAndroidNode",
   "launchFreshAndroidApp",
   "nativeTransition",
@@ -68,9 +78,10 @@ const MUTATING_FUNCTIONS = new Set([
   "tapTag",
 ]);
 
-const OBSERVATION_METHODS = new Set(["eventually", "observe"]);
+const OBSERVATION_METHODS = new Set(["eventually", "observe", "openControl"]);
 const OBSERVATION_FUNCTIONS = new Set(["observeUntil", "waitFor"]);
 const OBSERVATION_CALLBACK_ARGUMENTS = new Map([
+  ["openControl", 2],
   ["eventually", 1],
   ["observe", 1],
   ["observeUntil", 1],
@@ -259,7 +270,7 @@ export function auditJourneyStructure(text, filename = "release-journey-implemen
       const method = calledMethod(node);
       if (
         MUTATING_DRIVER_METHODS.has(method) ||
-        ["step", "transition", "action", "chooseOption"].includes(method)
+        ["step", "transition", "action", "chooseOption", "openControl", "openOption", "toggleOption", "repeatableAction", "repeatAction"].includes(method)
       ) {
         mutatingFunctions.add(name);
       }
@@ -284,17 +295,19 @@ export function auditJourneyStructure(text, filename = "release-journey-implemen
 
   const violations = [];
   function reportMutations(callback, label) {
+    if (callback && ts.isIdentifier(callback)) callback = functions.get(callback.text);
     if (!callback || (
       !ts.isArrowFunction(callback) &&
       !ts.isFunctionExpression(callback) &&
-      !ts.isMethodDeclaration(callback)
+      !ts.isMethodDeclaration(callback) &&
+      !ts.isFunctionDeclaration(callback)
     )) return;
     visit(callback.body, (child) => {
       const method = calledMethod(child);
       const called = calledFunction(child);
       if (
         MUTATING_DRIVER_METHODS.has(method) ||
-        ["step", "transition", "action", "chooseOption"].includes(method) ||
+        ["step", "transition", "action", "chooseOption", "openControl", "openOption", "toggleOption", "repeatableAction", "repeatAction"].includes(method) ||
         containsDomMutation(child) ||
         containsRawAndroidInput(child) ||
         (called && (MUTATING_FUNCTIONS.has(called) || mutatingFunctions.has(called)))
@@ -315,9 +328,24 @@ export function auditJourneyStructure(text, filename = "release-journey-implemen
     ) {
       reportMutations(node, `read-only driver method ${node.name.text}`);
     }
+    if (ts.isStringLiteralLike(node) &&
+        ["chart-reference-button", "tray-option-accessory-tac"].includes(node.text) &&
+        filename.endsWith("release-journey-implementations.mjs") && enclosingFunction(node) !== "openTacReferenceDocument") {
+      violations.push({ ...sourceLocation(source, node), message: "TAC reference navigation belongs to openTacReferenceDocument" });
+    }
     if (!ts.isCallExpression(node)) return;
     const method = calledMethod(node);
     const called = calledFunction(node);
+    if (method === "action") {
+      const id = node.arguments[1];
+      const literal = id && (ts.isStringLiteralLike(id) ? id.text
+        : ts.isTemplateExpression(id) ? id.head.text : null);
+      if (literal && (["chart-family-button", "ownship-source-button", "plate-load-button",
+        "flight-data-cell:nexrad_age", "plate-folder-button"].includes(literal) || literal.startsWith("plan-row:"))) {
+        violations.push({ ...sourceLocation(source, node),
+          message: "interactive surface must use openControl/openOption and own its input readiness" });
+      }
+    }
     if (method === "step") {
       violations.push({
         ...sourceLocation(source, node),
@@ -451,17 +479,74 @@ export function auditJourneyStructure(text, filename = "release-journey-implemen
   return violations;
 }
 
-export function auditQualificationJourneys(repoRoot) {
-  return AUDITED_JOURNEY_FILES.flatMap((relativePath) => {
-    const filename = resolve(repoRoot, relativePath);
-    return auditJourneyStructure(readFileSync(filename, "utf8"), filename)
-      .map((violation) => ({ ...violation, filename: relativePath }));
+const JOURNEY_METHODS = new Set([
+  "action", "transition", "chooseOption", "openControl", "openOption", "toggleOption",
+  "repeatAction", "repeatableAction", "eventually", "observe", "stable",
+]);
+// These are the implementation of the mechanism, not its consumers. Their
+// contract tests exercise physical delivery and the real transition runner.
+const RUNTIME_OWNERS = new Set([
+  "tools/e2e/release-journey-runtime.mjs",
+  "tools/e2e/transition-contract.mjs",
+  "tools/e2e/android-harness.mjs",
+]);
+
+function enclosingFunction(node) {
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    const name = functionName(parent);
+    if (name) return name;
+  }
+  return "<module>";
+}
+
+export function journeyCallInventory(text, filename) {
+  const source = ts.createSourceFile(filename, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const calls = [];
+  visit(source, node => {
+    const method = calledMethod(node) ?? calledFunction(node);
+    if (!JOURNEY_METHODS.has(method) && !["performTransition", "nativeTransition", "openInteractiveControl"].includes(method)) return;
+    calls.push({ filename, ...sourceLocation(source, node), owner: enclosingFunction(node),
+      method, description: node.arguments[method === "nativeTransition" ? 1 : 0]?.getText(source) ?? "" });
   });
+  return calls;
+}
+
+export function discoverJourneyConsumers(repoRoot) {
+  const files = [];
+  function scan(directory) {
+    for (const entry of readdirSync(resolve(repoRoot, directory), { withFileTypes: true })) {
+      const path = `${directory}/${entry.name}`;
+      if (entry.isDirectory()) scan(path);
+      else if (entry.name.endsWith(".mjs") && !entry.name.endsWith(".test.mjs") && !RUNTIME_OWNERS.has(path)) {
+        if (journeyCallInventory(readFileSync(resolve(repoRoot, path), "utf8"), path).length) files.push(path);
+      }
+    }
+  }
+  scan("tools/e2e");
+  scan("ui/web-app/scripts");
+  return files.sort();
+}
+
+export function auditQualificationJourneys(repoRoot) {
+  const missing = discoverJourneyConsumers(repoRoot).filter(path => !AUDITED_JOURNEY_FILES.includes(path));
+  return [
+    ...missing.map(filename => ({ filename, line: 1, column: 1,
+      message: "journey consumer is missing from AUDITED_JOURNEY_FILES" })),
+    ...AUDITED_JOURNEY_FILES.flatMap(relativePath => {
+      const filename = resolve(repoRoot, relativePath);
+      return auditJourneyStructure(readFileSync(filename, "utf8"), filename)
+        .map(violation => ({ ...violation, filename: relativePath }));
+    }),
+  ];
 }
 
 const invokedAsScript = process.argv[1] &&
   resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (invokedAsScript) {
+  if (process.argv.includes("--inventory")) {
+    console.log(JSON.stringify(discoverJourneyConsumers(REPO_ROOT).flatMap(filename =>
+      journeyCallInventory(readFileSync(resolve(REPO_ROOT, filename), "utf8"), filename)), null, 2));
+  }
   const violations = auditQualificationJourneys(REPO_ROOT);
   for (const violation of violations) {
     console.error(

@@ -80,7 +80,11 @@ export async function liveFeedProviderCutover(runtime, helpers, {
   await setLayerVisible(runtime, "metars", true);
   await setLayerVisible(runtime, "nexrad", false);
   await selectAirportFromMapSearch(runtime, "KSEA");
-  await runtime.driver.back();
+  await runtime.transition("dismiss cutover airport inspector", {
+    ready: () => runtime.driver.readElement("map-selection-tray"),
+    act: () => runtime.driver.back(),
+    complete: async () => !await runtime.driver.readElement("map-selection-tray"),
+  });
   const oldText = await weather(CUTOVER_MARKERS.old, 1);
   runtime.check("cutover.old-weather", oldText.includes(CUTOVER_MARKERS.old), oldText.slice(0, 400));
   const before = await mapState();

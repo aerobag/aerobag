@@ -12,7 +12,7 @@ import { ObservationTimeoutError } from "./transition-contract.mjs";
 
 const uid = label => `component:fpc:${{ KRNT: "0002", KPAE: "0003", S88: "0006", KPLU: "0007" }[label]}:Waypoint:waypoint`;
 
-function navigationModel(t, platform, { initial = "late", activation = "closure-first", next = "correct" } = {}) {
+function navigationModel(t, platform, { initial = "late", activation = "closure-first", next = "correct", operation = "activate_leg", label = "KPAE" } = {}) {
   const artifactDir = mkdtempSync(join(tmpdir(), "aerobag-plan-navigation-"));
   t.after(() => rmSync(artifactDir, { recursive: true, force: true }));
   const rows = Object.fromEntries(["KRNT", "KPAE", "S88", "KPLU"].map(label => [label, {
@@ -26,7 +26,7 @@ function navigationModel(t, platform, { initial = "late", activation = "closure-
   let pending = null;
   let clock = 0;
   const actions = [];
-  const target = { fromUid: uid("KRNT"), toUid: uid("KPAE") };
+  const target = { fromUid: uid("KRNT"), toUid: uid(label) };
   const driver = {
     platform,
     async readSessionRevision() { return 1; },
@@ -42,6 +42,7 @@ function navigationModel(t, platform, { initial = "late", activation = "closure-
       return guidance ? [{ id: `parity:plan-state:rows:5:active:${active}:from:${guidance.fromUid}:to:${guidance.toUid}` }] : [];
     },
     async readAction(id) {
+      if (id.startsWith("plan-row-action:") && !open) return null;
       if (id === "activate_next_leg") {
         // Reproduce the hosted ordering: the previous row action's rendered
         // guidance arrives between NEXT's baseline read and action readiness.
@@ -54,7 +55,7 @@ function navigationModel(t, platform, { initial = "late", activation = "closure-
     async performAction(id) {
       actions.push(id);
       if (id.startsWith("plan-row:")) { open = true; return; }
-      if (id === "plan-row-action:activate_leg") {
+      if (id === `plan-row-action:${operation}`) {
         if (activation === "lost-click") return;
         if (activation === "guidance-first") {
           guidance = target;
@@ -64,7 +65,7 @@ function navigationModel(t, platform, { initial = "late", activation = "closure-
         } else {
           open = false;
           if (activation === "closure-first") pending = () => { guidance = target; };
-          if (activation === "wrong-leg") guidance = { ...target, toUid: `${uid("KPAE")}-other` };
+          if (activation === "wrong-leg") guidance = { ...target, toUid: `${uid(label)}-other` };
           if (activation === "missing-guidance") guidance = null;
         }
         return;
@@ -146,4 +147,19 @@ for (const platform of ["android", "web"]) {
     await assert.rejects(activateNextPlanLeg(model.runtime, "KPAE", "S88"), /already satisfied before the action/);
     assert.deepEqual(model.actions, []);
   });
+}
+
+for (const platform of ["android", "web"]) {
+  for (const activation of ["closure-first", "guidance-first", "lost-click", "still-open", "wrong-leg", "missing-guidance"]) {
+    test(`${platform}: direct-to owns exact target guidance and menu closure (${activation})`, async t => {
+      const m = navigationModel(t, platform, { initial: "target", activation, operation: "direct_to", label: "KPLU" });
+      const operation = planAction(m.runtime, "KPLU", "direct_to");
+      if (["closure-first", "guidance-first"].includes(activation)) {
+        await operation;
+        assert.equal(m.guidance.toUid, uid("KPLU"));
+        assert.equal(m.open, false);
+      } else await assert.rejects(operation, ObservationTimeoutError);
+      assert.deepEqual(m.actions, [`plan-row:${uid("KPLU")}`, "plan-row-action:direct_to"]);
+    });
+  }
 }

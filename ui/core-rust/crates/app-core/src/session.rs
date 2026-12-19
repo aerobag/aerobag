@@ -3891,13 +3891,39 @@ pub fn push_situation_sample_in_session(
     handle: u32,
     sample: crate::SituationSample,
 ) -> AppResult<HadOperationOutcome> {
+    push_position_in_session(handle, sample, None)
+}
+
+pub fn push_native_position_in_session(
+    handle: u32,
+    input: crate::NativePositionInput,
+) -> AppResult<HadOperationOutcome> {
+    let Some(sample) = crate::SituationSample::from_native(&input) else {
+        let slot = session_slot(handle)?;
+        let session = slot.lock_running()?;
+        if session.coordinator.debug_state.gps_capture {
+            crate::core_debug_log(
+                "ownship.gps_capture.rejected",
+                &serde_json::json!({"input": input}),
+            );
+        }
+        return unchanged_session_update_outcome(&session);
+    };
+    push_position_in_session(handle, sample, Some(&input))
+}
+
+fn push_position_in_session(
+    handle: u32,
+    sample: crate::SituationSample,
+    native: Option<&crate::NativePositionInput>,
+) -> AppResult<HadOperationOutcome> {
     let slot = session_slot(handle)?;
     let mut session_guard = slot.lock_running()?;
     let session = &mut *session_guard;
     if session.receiver_replay.is_some() {
         return unchanged_session_update_outcome(session);
     }
-    let motion = apply_ownship_sample(session, sample)?;
+    let motion = apply_ownship_sample(session, sample, native)?;
     changed_session_update_outcome_for_ownship_motion(session, Some(motion))
 }
 
@@ -3926,21 +3952,24 @@ fn maybe_log_gps_capture_status(session: &UiSession, update: &crate::OwnshipSour
     );
 }
 
-fn maybe_log_gps_capture_sample(session: &UiSession, sample: &crate::SituationSample) {
-    if !session.coordinator.debug_state.gps_capture
-        || !is_gps_capture_source_kind(sample.source_kind)
-    {
-        return;
-    }
-    if session
+fn log_gps_capture_sample(
+    session: &UiSession,
+    sample: &crate::SituationSample,
+    native: Option<&crate::NativePositionInput>,
+) {
+    let accepted = session
         .situation
         .ownship()
         .sources
         .iter()
         .find(|source| source.source_id == sample.source_id)
         .and_then(|source| source.latest_sample.as_ref())
-        .is_some_and(|latest_sample| latest_sample == sample)
-    {
+        .is_some_and(|latest_sample| latest_sample == sample);
+    if !accepted {
+        crate::core_debug_log(
+            "ownship.gps_capture.rejected",
+            &serde_json::json!({"sample": sample, "native": native}),
+        );
         return;
     }
     crate::core_debug_log(
@@ -3949,6 +3978,7 @@ fn maybe_log_gps_capture_sample(session: &UiSession, sample: &crate::SituationSa
             "kind": "sample",
             "source_id": sample.source_id,
             "source_kind": sample.source_kind,
+            "native": native,
             "sample": sample,
         }),
     );
@@ -5273,6 +5303,14 @@ pub fn perform_flight_data_command_in_session(
             received_epoch_ms, ..
         } = &command
         {
+            if session.coordinator.debug_state.gps_capture {
+                crate::core_debug_log(
+                    "ownship.gps_capture.pressure",
+                    &serde_json::json!({
+                        "kind": "pressure", "observation": &command,
+                    }),
+                );
+            }
             advance_session_wall_clock(session, *received_epoch_ms);
         }
         let now = session.coordinator.wall_clock_epoch_ms;
@@ -7282,7 +7320,8 @@ pub fn apply_receiver_delivery_in_session(
                 if let Some(sample) =
                     sample.filter(|sample| previous.ownship.as_ref() != Some(*sample))
                 {
-                    sequenced = apply_ownship_sample(session, sample.clone())?.sequenced_guidance;
+                    sequenced =
+                        apply_ownship_sample(session, sample.clone(), None)?.sequenced_guidance;
                 }
                 session
                     .situation
@@ -14307,7 +14346,7 @@ fn apply_adsb_ownship_update(
 ) -> AppResult<()> {
     set_adsb_ownship_status(session, update.connection_state, update.status_label)?;
     if let Some(sample) = update.sample {
-        apply_ownship_sample(session, sample)?;
+        apply_ownship_sample(session, sample, None)?;
     }
     sync_adsb_ownship_status_record(session);
     Ok(())
@@ -16186,8 +16225,21 @@ fn register_manual_ownship_source(
 fn apply_ownship_sample(
     session: &mut UiSession,
     sample: crate::SituationSample,
+    native: Option<&crate::NativePositionInput>,
 ) -> AppResult<OwnshipMotionResult> {
     let terrain_key_before = ownship_terrain_refresh_key(session);
+    advance_session_wall_clock(session, sample.received_time_epoch_ms);
+    // A delayed timer must not let a newly reacquired fix sequence across a gap.
+    let now = session.coordinator.wall_clock_epoch_ms;
+    if session
+        .situation
+        .ownship()
+        .controls
+        .next_refresh_epoch_ms
+        .is_some_and(|deadline| now >= deadline)
+    {
+        session.situation.refresh_ownship_at(now);
+    }
     let previous_source_id = session
         .situation
         .ownship()
@@ -16195,9 +16247,13 @@ fn apply_ownship_sample(
         .active_source_id
         .clone();
     let previous_position = session.situation.ownship().render.position;
-    maybe_log_gps_capture_sample(session, &sample);
-    advance_session_wall_clock(session, sample.received_time_epoch_ms);
-    session.situation.push_sample(sample);
+    let capture = (session.coordinator.debug_state.gps_capture
+        && is_gps_capture_source_kind(sample.source_kind))
+    .then(|| sample.clone());
+    session.situation.push_sample(sample, now);
+    if let Some(record) = capture {
+        log_gps_capture_sample(session, &record, native);
+    }
     let current_source_id = session
         .situation
         .ownship()
@@ -16295,6 +16351,7 @@ fn apply_situation_to_ownship(
             pressure_altitude_ft: None,
             vertical_speed_fpm: None,
         },
+        None,
     )
 }
 
@@ -16335,6 +16392,7 @@ fn apply_playback_state_to_ownship(
             pressure_altitude_ft: None,
             vertical_speed_fpm: None,
         },
+        None,
     )?;
     session
         .situation
@@ -35407,8 +35465,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn raw_ownship_sample_sequences_across_active_leg_finish_line() {
+    fn create_finish_line_session() -> u32 {
         let plan = short_lat_lon_preview_plan();
         let a = LatLon {
             lat: 40.0,
@@ -35441,15 +35498,60 @@ mod tests {
             ],
         )
         .expect("install guidance geometry");
+        init.handle
+    }
 
+    #[test]
+    fn gnss_reacquisition_recovers_without_sequencing_across_a_gap() {
+        for (second_fix, expected_leg) in [(2_000, 1), (30_000, 0)] {
+            let handle = create_finish_line_session();
+            // No intervening refresh: a stalled Android UI cannot be relied on
+            // to trigger the expiry before the next callback.
+            for (time, lat, lon) in [(1_000, 40.0, -120.0), (second_fix, 40.002, -119.948)] {
+                let input = serde_json::from_value(serde_json::json!({
+                    "kind":"gnss","delivered_epoch_ms":time+200,"delivered_elapsed_ms":time+200,
+                    "fix":{"source_id":"android-gps","fix_elapsed_ms":time,"callback_elapsed_ms":time+100,
+                        "fix_utc_epoch_ms":time,"latitude":lat,"longitude":lon,"horizontal_accuracy_m":5,
+                        "msl_from_geoid":false,"mock":false}
+                })).unwrap();
+                super::push_native_position_in_session(handle, input).unwrap();
+            }
+            let snapshot = get_session_snapshot(handle).unwrap();
+            assert_eq!(
+                snapshot.app_ui_state.ownship.render.position,
+                Some(LatLon {
+                    lat: 40.002,
+                    lon: -119.948
+                })
+            );
+            assert_eq!(
+                snapshot
+                    .app_state
+                    .active_plan
+                    .unwrap()
+                    .guidance
+                    .unwrap()
+                    .active_leg_index,
+                expected_leg
+            );
+            destroy_session(handle);
+        }
+    }
+
+    #[test]
+    fn raw_ownship_sample_sequences_across_active_leg_finish_line() {
+        let handle = create_finish_line_session();
         super::push_situation_sample_in_session(
-            init.handle,
+            handle,
             SituationSample {
                 source_id: OwnshipSourceId("test-gps".to_string()),
                 source_kind: OwnshipSourceKind::DeviceGps,
                 event_time_epoch_ms: 500,
                 received_time_epoch_ms: 500,
-                position: Some(a),
+                position: Some(LatLon {
+                    lat: 40.0,
+                    lon: -120.0,
+                }),
                 horizontal_accuracy_m: None,
                 vertical_accuracy_m: None,
                 track_deg_true: Some(90.0),
@@ -35462,7 +35564,7 @@ mod tests {
         )
         .expect("push pre-crossing sample");
         let outcome = super::push_situation_sample_in_session(
-            init.handle,
+            handle,
             SituationSample {
                 source_id: OwnshipSourceId("test-gps".to_string()),
                 source_kind: OwnshipSourceKind::DeviceGps,
@@ -35488,7 +35590,7 @@ mod tests {
         assert!(invalidations.contains(&UiInvalidation::FlightPlanRoute));
         assert!(invalidations.contains(&UiInvalidation::MapOverlay));
 
-        let snapshot = get_session_snapshot(init.handle).expect("snapshot");
+        let snapshot = get_session_snapshot(handle).expect("snapshot");
         let guidance = snapshot
             .app_state
             .active_plan
@@ -35497,6 +35599,7 @@ mod tests {
             .expect("guidance");
         assert_eq!(guidance.active_leg_index, 1);
         assert_eq!(guidance.active_detail_index, Some(1));
+        destroy_session(handle);
     }
 
     #[test]
@@ -36679,8 +36782,11 @@ mod tests {
             1_200.0,
         )
         .expect("resume GPS");
-        assert_eq!(resumed.app_ui_state.ownship.controls.launcher_label, "GPS");
-        assert!(resumed.app_ui_state.ownship.render.draw_aircraft);
+        assert_eq!(
+            resumed.app_ui_state.ownship.controls.launcher_label,
+            "No GPS"
+        );
+        assert!(!resumed.app_ui_state.ownship.render.draw_aircraft);
         assert_enabled_situation_controls(&resumed, &[SituationControlInput::Pause]);
 
         let sleeping =

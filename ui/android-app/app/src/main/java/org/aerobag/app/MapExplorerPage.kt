@@ -266,7 +266,7 @@ import org.aerobag.app.domain.ScreenPoint
 import org.aerobag.app.domain.SequencingMode
 import org.aerobag.app.domain.SituationControlInput
 import org.aerobag.app.domain.SituationRingCandidate
-import org.aerobag.app.domain.SituationSample
+import org.aerobag.app.generated.NativePositionInput
 import org.aerobag.app.domain.SourceConnectionState
 import org.aerobag.app.domain.TileStorageKind
 import org.aerobag.app.domain.TerrainOverlayQueryResult
@@ -2549,19 +2549,12 @@ internal fun MapExplorerPage(
             }
             applySessionCommand("pushSituationSample") {
                 uiSession.pushSituationSample(
-                    SituationSample(
+                    NativePositionInput.Simulation(
                         sourceId = PerfScenarioKorsOwnshipSourceId,
-                        sourceKind = OwnshipSourceKind.FlightPlanSimulator,
-                        eventTimeEpochMs = scenarioNowMs,
-                        receivedTimeEpochMs = scenarioNowMs,
-                        position = LatLonPoint(
-                            lat = PerfScenarioKorsStressCenterLat,
-                            lon = PerfScenarioKorsStressCenterLon,
-                        ),
-                        horizontalAccuracyM = 5.0,
-                        verticalAccuracyM = 10.0,
+                        epochMs = scenarioNowMs,
+                        latitude = PerfScenarioKorsStressCenterLat,
+                        longitude = PerfScenarioKorsStressCenterLon,
                         trackDegTrue = 315.0,
-                        headingDegTrue = 315.0,
                         groundSpeedKt = 120.0,
                         altitudeMslFt = PerfScenarioKorsStressAltitudeMslFt,
                     ),

@@ -568,9 +568,9 @@ pub fn push_situation_sample_in_session_paged_json(
     handle: u64,
     sample_json: &str,
 ) -> Result<String, String> {
-    let sample: app_core::SituationSample =
+    let sample: app_core::NativePositionInput =
         serde_json::from_str(sample_json).map_err(|err| err.to_string())?;
-    let outcome = app_core::push_situation_sample_in_session(handle as u32, sample)
+    let outcome = app_core::push_native_position_in_session(handle as u32, sample)
         .map_err(|err| err.to_string())?;
     serde_json::to_string(&outcome).map_err(|err| err.to_string())
 }

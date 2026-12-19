@@ -247,6 +247,54 @@ pub struct FlightDataEditorAction {
     pub disabled_reason: Option<String>,
 }
 
+/// A single position from the device GNSS provider. Elapsed times use the same
+/// boot clock. The provider's UTC timestamp is evidence, not a freshness clock.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DeviceGnssFix {
+    pub source_id: String,
+    pub fix_utc_epoch_ms: i64,
+    pub fix_elapsed_ms: i64,
+    pub callback_elapsed_ms: i64,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub horizontal_accuracy_m: f64,
+    pub ellipsoid_altitude_m: Option<f64>,
+    pub ellipsoid_accuracy_m: Option<f64>,
+    pub msl_altitude_m: Option<f64>,
+    pub msl_accuracy_m: Option<f64>,
+    pub msl_from_geoid: bool,
+    pub bearing_deg: Option<f64>,
+    pub bearing_accuracy_deg: Option<f64>,
+    pub speed_mps: Option<f64>,
+    pub speed_accuracy_mps: Option<f64>,
+    pub satellite_status_elapsed_ms: Option<i64>,
+    pub satellites_used: Option<i32>,
+    pub mock: bool,
+}
+
+/// The native host cannot label an arbitrary situation sample as device GPS.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NativePositionInput {
+    Gnss {
+        fix: DeviceGnssFix,
+        delivered_epoch_ms: i64,
+        delivered_elapsed_ms: i64,
+    },
+    Simulation {
+        source_id: String,
+        epoch_ms: i64,
+        latitude: f64,
+        longitude: f64,
+        track_deg_true: f64,
+        ground_speed_kt: f64,
+        altitude_msl_ft: f64,
+    },
+}
+
 /// Device observations and UI inputs are interpreted by the same core-owned altimeter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

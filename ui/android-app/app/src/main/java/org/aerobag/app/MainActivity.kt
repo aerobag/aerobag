@@ -279,9 +279,8 @@ import org.aerobag.app.domain.MapDisplayFrame
 import org.aerobag.app.domain.SequencingMode
 import org.aerobag.app.domain.SituationControlInput
 import org.aerobag.app.domain.SituationRingCandidate
-import org.aerobag.app.domain.SituationSample
+import org.aerobag.app.generated.NativePositionInput
 import org.aerobag.app.domain.SourceConnectionState
-import org.aerobag.app.domain.LatLonPoint
 import org.aerobag.app.domain.TileStorageKind
 import org.aerobag.app.domain.UiDataStatusPageFact
 import org.aerobag.app.domain.UiDataStatusPageRow
@@ -3270,9 +3269,6 @@ internal fun AerobagApp(
                 AndroidGpsSource.registration(paused = AndroidGpsPower.isGpsPaused(appContext)),
             )
         }
-        applyBackgroundSessionCommand("updateOwnshipSourceStatus", "AerobagOwnship") {
-            uiSession.updateOwnshipSourceStatus(AndroidGpsSource.status.value)
-        }
         launch {
             suspend fun applyPendingGpsControl() {
                 val input = AndroidGpsPower.pendingControl(appContext) ?: return
@@ -3288,17 +3284,13 @@ internal fun AerobagApp(
                 applyPendingGpsControl()
             }
         }
-        launch {
-            AndroidGpsSource.status.collect { status ->
-                applyBackgroundSessionCommand("updateOwnshipSourceStatus", "AerobagOwnship") {
-                    uiSession.updateOwnshipSourceStatus(status)
+        AndroidGpsSource.updates.collect { update ->
+            when (update) {
+                is AndroidGpsSource.Update.Status -> applyBackgroundSessionCommand("updateOwnshipSourceStatus", "AerobagOwnship") {
+                    uiSession.updateOwnshipSourceStatus(update.status)
                 }
-            }
-        }
-        launch {
-            AndroidGpsSource.samples.collect { sample ->
-                applyBackgroundSessionCommand("pushSituationSample", "AerobagOwnship") {
-                    uiSession.pushSituationSample(sample)
+                is AndroidGpsSource.Update.Fix -> applyBackgroundSessionCommand("pushSituationSample", "AerobagOwnship") {
+                    uiSession.pushGnssFix(update.fix)
                 }
             }
         }
@@ -3340,19 +3332,12 @@ internal fun AerobagApp(
             val sampleTime = System.currentTimeMillis()
             applyBackgroundSessionCommand("pushSituationSample", AndroidPerfScenarioTag) {
                 uiSession.pushSituationSample(
-                    SituationSample(
+                    NativePositionInput.Simulation(
                         sourceId = sourceId,
-                        sourceKind = OwnshipSourceKind.FlightPlanSimulator,
-                        eventTimeEpochMs = sampleTime,
-                        receivedTimeEpochMs = sampleTime,
-                        position = LatLonPoint(
-                            lat = 47.4931 + index * 0.00005,
-                            lon = -122.2157 + index * 0.00005,
-                        ),
-                        horizontalAccuracyM = 3.0,
-                        verticalAccuracyM = 5.0,
+                        epochMs = sampleTime,
+                        latitude = 47.4931 + index * 0.00005,
+                        longitude = -122.2157 + index * 0.00005,
                         trackDegTrue = 45.0,
-                        headingDegTrue = 45.0,
                         groundSpeedKt = 90.0,
                         altitudeMslFt = 1_000.0,
                     ),

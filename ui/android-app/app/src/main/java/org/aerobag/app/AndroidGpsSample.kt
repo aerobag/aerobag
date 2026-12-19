@@ -6,22 +6,26 @@ package org.aerobag.app
 
 import android.content.Context
 import android.location.Location
+import android.location.LocationManager
 import android.util.Log
 import androidx.annotation.WorkerThread
 import androidx.core.location.LocationCompat
 import androidx.core.location.altitude.AltitudeConverterCompat
 import java.io.IOException
-import org.aerobag.app.domain.LatLonPoint
-import org.aerobag.app.domain.OwnshipSourceKind
-import org.aerobag.app.domain.SituationSample
+import org.aerobag.app.generated.DeviceGnssFix
+
+internal data class SatelliteStatus(val elapsedMs: Long, val used: Int)
 
 @WorkerThread
-internal fun Location.toSituationSample(context: Context, nowEpochMs: Long): SituationSample {
-    // Play Services can omit MSL even when the OS location cache has it. Use
-    // AndroidX's bundled geoid model, never ellipsoid height or a fixed offset.
-    if (!LocationCompat.hasMslAltitude(this) && hasAltitude() && altitude.isFinite() &&
-        latitude in -90.0..90.0 && longitude in -180.0..180.0
-    ) {
+internal fun Location.toGnssFix(context: Context, callbackElapsedMs: Long, satellites: SatelliteStatus?): DeviceGnssFix? {
+    // This boundary accepts only the named provider, never a high-accuracy
+    // fused estimate. Non-finite values cannot cross the JSON bridge.
+    if (provider != LocationManager.GPS_PROVIDER || !hasAccuracy() ||
+        !accuracy.isFinite() || !latitude.isFinite() || !longitude.isFinite()
+    ) return null
+    val suppliedMsl = LocationCompat.hasMslAltitude(this)
+    val ellipsoid = altitude.takeIf { hasAltitude() && it.isFinite() }
+    if (!suppliedMsl && ellipsoid != null && latitude in -90.0..90.0 && longitude in -180.0..180.0) {
         try {
             AltitudeConverterCompat.addMslAltitudeToLocation(context, this)
         } catch (error: IOException) {
@@ -29,30 +33,32 @@ internal fun Location.toSituationSample(context: Context, nowEpochMs: Long): Sit
             Log.w("AerobagGps", "GPS geoid model unavailable", error)
         }
     }
-    val mslAltitudeM = if (LocationCompat.hasMslAltitude(this)) {
-        LocationCompat.getMslAltitudeMeters(this)
-    } else {
-        null
-    }
-    return SituationSample(
+    val msl = if (LocationCompat.hasMslAltitude(this)) {
+        LocationCompat.getMslAltitudeMeters(this).takeIf { it.isFinite() }
+    } else null
+    return DeviceGnssFix(
         sourceId = AndroidGpsSource.SourceId,
-        sourceKind = OwnshipSourceKind.DeviceGps,
-        eventTimeEpochMs = time.takeIf { it > 0L } ?: nowEpochMs,
-        receivedTimeEpochMs = nowEpochMs,
-        position = LatLonPoint(lat = latitude, lon = longitude),
-        horizontalAccuracyM = if (hasAccuracy()) accuracy.toDouble() else null,
-        verticalAccuracyM = if (mslAltitudeM != null && LocationCompat.hasMslAltitudeAccuracy(this)) {
-            LocationCompat.getMslAltitudeAccuracyMeters(this).toDouble()
-        } else {
-            null
-        },
-        trackDegTrue = if (hasBearing()) bearing.toDouble() else null,
-        headingDegTrue = if (hasBearing()) bearing.toDouble() else null,
-        groundSpeedKt = if (hasSpeed()) speed.toDouble() * MetersPerSecondToKnots else null,
-        altitudeMslFt = mslAltitudeM?.times(MetersToFeet),
-        pressureAltitudeFt = null,
+        fixUtcEpochMs = time,
+        fixElapsedMs = elapsedRealtimeNanos / 1_000_000L,
+        callbackElapsedMs = callbackElapsedMs,
+        latitude = latitude,
+        longitude = longitude,
+        horizontalAccuracyM = accuracy.toDouble(),
+        ellipsoidAltitudeM = ellipsoid,
+        ellipsoidAccuracyM = verticalAccuracyMeters.measurement(hasVerticalAccuracy()),
+        mslAltitudeM = msl,
+        mslAccuracyM = if (msl != null && LocationCompat.hasMslAltitudeAccuracy(this)) {
+            LocationCompat.getMslAltitudeAccuracyMeters(this).toDouble().takeIf { it.isFinite() }
+        } else null,
+        mslFromGeoid = !suppliedMsl && msl != null,
+        bearingDeg = bearing.measurement(hasBearing()),
+        bearingAccuracyDeg = bearingAccuracyDegrees.measurement(hasBearingAccuracy()),
+        speedMps = speed.measurement(hasSpeed()),
+        speedAccuracyMps = speedAccuracyMetersPerSecond.measurement(hasSpeedAccuracy()),
+        satellitesUsed = satellites?.used,
+        satelliteStatusElapsedMs = satellites?.elapsedMs,
+        mock = LocationCompat.isMock(this),
     )
 }
 
-private const val MetersToFeet = 3.280839895
-private const val MetersPerSecondToKnots = 1.943844492
+private fun Float.measurement(present: Boolean): Double? = takeIf { present && it.isFinite() }?.toDouble()

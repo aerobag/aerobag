@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::geometry::LatLon;
 
-// Stationary indoor Android GPS fixes commonly arrive 6-7 seconds apart.
+// Allow intermittent reception, but never renew a fix just because it was redelivered.
 const DEFAULT_STALE_AFTER_MS: i64 = 10_000;
 const LIVE_NETWORK_STALE_AFTER_MS: i64 = 15_000;
 const FEET_PER_NAUTICAL_MILE: f64 = 6076.12;
@@ -153,6 +153,82 @@ pub struct SituationSample {
     pub vertical_speed_fpm: Option<f64>,
 }
 
+impl SituationSample {
+    pub(crate) fn from_native(input: &crate::NativePositionInput) -> Option<Self> {
+        match input {
+            crate::NativePositionInput::Gnss {
+                fix,
+                delivered_epoch_ms,
+                delivered_elapsed_ms,
+            } => {
+                if fix.fix_elapsed_ms <= 0
+                    || fix.fix_elapsed_ms > fix.callback_elapsed_ms
+                    || fix.callback_elapsed_ms > *delivered_elapsed_ms
+                    || !(-90.0..=90.0).contains(&fix.latitude)
+                    || !(-180.0..=180.0).contains(&fix.longitude)
+                    || !fix.horizontal_accuracy_m.is_finite()
+                    || fix.horizontal_accuracy_m < 0.0
+                {
+                    return None;
+                }
+                // Include both OS latency and time waiting for geoid I/O or the
+                // session lock. Never compare a GNSS UTC clock with device UTC.
+                let age_ms = delivered_elapsed_ms - fix.fix_elapsed_ms;
+                let msl = fix.msl_altitude_m.filter(|m| m.is_finite());
+                Some(Self {
+                    source_id: OwnshipSourceId(fix.source_id.clone()),
+                    source_kind: OwnshipSourceKind::DeviceGps,
+                    event_time_epoch_ms: delivered_epoch_ms.checked_sub(age_ms)?,
+                    received_time_epoch_ms: *delivered_epoch_ms,
+                    position: Some(LatLon {
+                        lat: fix.latitude,
+                        lon: fix.longitude,
+                    }),
+                    horizontal_accuracy_m: Some(fix.horizontal_accuracy_m),
+                    vertical_accuracy_m: msl
+                        .and(fix.msl_accuracy_m)
+                        .filter(|m| m.is_finite() && *m >= 0.0),
+                    track_deg_true: fix.bearing_deg.filter(|v| (0.0..360.0).contains(v)),
+                    heading_deg_true: None,
+                    ground_speed_kt: fix
+                        .speed_mps
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .map(|v| v * 3600.0 / 1852.0),
+                    altitude_msl_ft: msl.map(|m| m * FEET_PER_METER),
+                    pressure_altitude_ft: None,
+                    vertical_speed_fpm: None,
+                })
+            }
+            crate::NativePositionInput::Simulation {
+                source_id,
+                epoch_ms,
+                latitude,
+                longitude,
+                track_deg_true,
+                ground_speed_kt,
+                altitude_msl_ft,
+            } => Some(Self {
+                source_id: OwnshipSourceId(source_id.clone()),
+                source_kind: OwnshipSourceKind::FlightPlanSimulator,
+                event_time_epoch_ms: *epoch_ms,
+                received_time_epoch_ms: *epoch_ms,
+                position: Some(LatLon {
+                    lat: *latitude,
+                    lon: *longitude,
+                }),
+                horizontal_accuracy_m: None,
+                vertical_accuracy_m: None,
+                track_deg_true: Some(*track_deg_true),
+                heading_deg_true: None,
+                ground_speed_kt: Some(*ground_speed_kt),
+                altitude_msl_ft: Some(*altitude_msl_ft),
+                pressure_altitude_ft: None,
+                vertical_speed_fpm: None,
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OwnshipSourceStatus {
     pub source_id: OwnshipSourceId,
@@ -177,6 +253,49 @@ pub struct OwnshipSourceStatus {
     pub latest_sample: Option<SituationSample>,
     #[serde(default)]
     pub recent_samples: Vec<SituationSample>,
+}
+
+impl OwnshipSourceStatus {
+    /// All freshness checks and the UI wakeup use this same exclusive deadline.
+    fn expiry_epoch_ms(&self) -> Option<i64> {
+        if self.source_kind == OwnshipSourceKind::FlightPlanSimulator {
+            return None;
+        }
+        let sample = self.latest_sample.as_ref()?;
+        let received = sample.received_time_epoch_ms;
+        let anchor = if self.source_kind == OwnshipSourceKind::DeviceGps {
+            sample.event_time_epoch_ms.min(received)
+        } else {
+            received
+        };
+        Some(anchor.saturating_add(self.stale_after_ms).saturating_add(1))
+    }
+
+    fn lose_device_fix(&mut self) {
+        if self.source_kind == OwnshipSourceKind::DeviceGps {
+            self.latest_sample = None;
+            self.recent_samples.clear();
+        }
+    }
+
+    fn set_power(&mut self, power: Option<OwnshipSourcePowerState>) {
+        self.power_state = power;
+        if power_state_suspended(power) && self.source_kind == OwnshipSourceKind::DeviceGps {
+            self.lose_device_fix();
+            self.connection_state = SourceConnectionState::Searching;
+            self.status_label = "Searching".into();
+        }
+    }
+
+    fn has_live_position(&self) -> bool {
+        self.enabled
+            && !power_state_suspended(self.power_state)
+            && self.connection_state == SourceConnectionState::Connected
+            && self
+                .latest_sample
+                .as_ref()
+                .is_some_and(|sample| sample.position.is_some())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -419,7 +538,7 @@ pub fn register_source(
             existing.selectable = registration.selectable;
             existing.auto_eligible = registration.auto_eligible;
             existing.stale_after_ms = stale_after_ms;
-            existing.power_state = registration.power_state;
+            existing.set_power(registration.power_state);
         }
         None => next.sources.push(OwnshipSourceStatus {
             source_id: registration.source_id,
@@ -470,11 +589,11 @@ pub fn set_source_power_paused(
     else {
         return next;
     };
-    source.power_state = Some(if paused {
+    source.set_power(Some(if paused {
         OwnshipSourcePowerState::Paused
     } else {
         OwnshipSourcePowerState::Running
-    });
+    }));
     if paused {
         next.policy.selection = OwnshipSelectionPolicy::Manual {
             source_id: source_id.clone(),
@@ -496,11 +615,11 @@ pub fn set_source_power_sleeping(
     else {
         return next;
     };
-    source.power_state = match (source.power_state, sleeping) {
+    source.set_power(match (source.power_state, sleeping) {
         (Some(OwnshipSourcePowerState::Running), true) => Some(OwnshipSourcePowerState::Sleeping),
         (Some(OwnshipSourcePowerState::Sleeping), false) => Some(OwnshipSourcePowerState::Running),
         (power_state, _) => power_state,
-    };
+    });
     refresh(&next)
 }
 
@@ -524,6 +643,9 @@ pub fn update_source_status(
         source.connection_state = update.connection_state;
         source.enabled = update.enabled;
         source.status_label = update.status_label;
+        if !source.enabled || source.connection_state != SourceConnectionState::Connected {
+            source.lose_device_fix();
+        }
     }
     refresh(&next)
 }
@@ -546,6 +668,15 @@ pub fn select_source(state: &OwnshipState, selection: OwnshipSelectionCommand) -
 }
 
 pub fn push_sample(state: &OwnshipState, sample: SituationSample) -> OwnshipState {
+    push_sample_at(state, sample, latest_receipt(state))
+}
+
+pub(crate) fn push_sample_at(
+    state: &OwnshipState,
+    sample: SituationSample,
+    now_epoch_ms: i64,
+) -> OwnshipState {
+    let now_epoch_ms = now_epoch_ms.max(sample.received_time_epoch_ms);
     let mut next = state.clone();
     match next
         .sources
@@ -581,10 +712,27 @@ pub fn push_sample(state: &OwnshipState, sample: SituationSample) -> OwnshipStat
             next.sources.push(source);
         }
     }
-    refresh(&next)
+    refresh_at(&next, now_epoch_ms)
 }
 
 fn apply_sample(source: &mut OwnshipSourceStatus, sample: SituationSample) {
+    if sample.source_kind == OwnshipSourceKind::DeviceGps {
+        if power_state_suspended(source.power_state)
+            || source
+                .last_event_time_epoch_ms
+                .is_some_and(|last| sample.event_time_epoch_ms <= last)
+        {
+            return;
+        }
+        if source
+            .expiry_epoch_ms()
+            .is_some_and(|expires| sample.event_time_epoch_ms >= expires)
+            || sample.altitude_msl_ft.is_none()
+        {
+            source.recent_samples.clear();
+        }
+        source.enabled = true;
+    }
     source.source_kind = sample.source_kind;
     source.last_event_time_epoch_ms = Some(sample.event_time_epoch_ms);
     source.last_received_time_epoch_ms = Some(sample.received_time_epoch_ms);
@@ -617,14 +765,17 @@ fn prune_recent_samples(source: &mut OwnshipSourceStatus) {
     });
 }
 
-fn refresh(state: &OwnshipState) -> OwnshipState {
-    let now_epoch_ms = state
+fn latest_receipt(state: &OwnshipState) -> i64 {
+    state
         .sources
         .iter()
         .filter_map(|source| source.last_received_time_epoch_ms)
         .max()
-        .unwrap_or(0);
-    refresh_at(state, now_epoch_ms)
+        .unwrap_or(0)
+}
+
+fn refresh(state: &OwnshipState) -> OwnshipState {
+    refresh_at(state, latest_receipt(state))
 }
 
 pub fn refresh_at(state: &OwnshipState, now_epoch_ms: i64) -> OwnshipState {
@@ -642,7 +793,13 @@ fn resolve_state(
 ) -> ResolvedOwnshipState {
     for source in sources.iter_mut() {
         source.active = false;
-        if source.enabled && source.latest_sample.is_some() && !is_fresh(source, now_epoch_ms) {
+        if source.enabled
+            && source.latest_sample.is_some()
+            && source
+                .expiry_epoch_ms()
+                .is_some_and(|deadline| now_epoch_ms >= deadline)
+        {
+            source.lose_device_fix();
             source.connection_state = SourceConnectionState::Stale;
             source.status_label = "Stale".to_string();
         }
@@ -664,17 +821,15 @@ fn resolve_state(
 
     let selected = match &policy.selection {
         OwnshipSelectionPolicy::Manual { source_id } => sources.iter_mut().find(|source| {
-            source.source_id == *source_id && is_manual_candidate(source, now_epoch_ms)
+            source.source_id == *source_id && source.selectable && source.has_live_position()
         }),
         OwnshipSelectionPolicy::Auto => {
-            if let Some(found) =
-                pick_by_priority(sources, &policy.source_priority, now_epoch_ms, policy)
-            {
+            if let Some(found) = pick_by_priority(sources, &policy.source_priority, policy) {
                 Some(found)
             } else {
                 sources
                     .iter_mut()
-                    .find(|source| is_candidate(source, now_epoch_ms, policy))
+                    .find(|source| is_candidate(source, policy))
             }
         }
     };
@@ -734,55 +889,27 @@ fn resolve_state(
 fn pick_by_priority<'a>(
     sources: &'a mut [OwnshipSourceStatus],
     priority: &[OwnshipSourceId],
-    now_epoch_ms: i64,
     policy: &OwnshipPolicy,
 ) -> Option<&'a mut OwnshipSourceStatus> {
     for source_id in priority {
-        if let Some(index) = sources.iter().position(|source| {
-            source.source_id == *source_id && is_candidate(source, now_epoch_ms, policy)
-        }) {
+        if let Some(index) = sources
+            .iter()
+            .position(|source| source.source_id == *source_id && is_candidate(source, policy))
+        {
             return sources.get_mut(index);
         }
     }
     None
 }
 
-fn is_manual_candidate(source: &OwnshipSourceStatus, now_epoch_ms: i64) -> bool {
-    source.enabled
-        && !power_state_suspended(source.power_state)
-        && source.selectable
-        && source.connection_state == SourceConnectionState::Connected
-        && source
-            .latest_sample
-            .as_ref()
-            .is_some_and(|sample| sample.position.is_some())
-        && is_fresh(source, now_epoch_ms)
-}
-
-fn is_candidate(source: &OwnshipSourceStatus, now_epoch_ms: i64, policy: &OwnshipPolicy) -> bool {
-    source.enabled
-        && !power_state_suspended(source.power_state)
-        && source.auto_eligible
-        && source.connection_state == SourceConnectionState::Connected
-        && source
-            .latest_sample
-            .as_ref()
-            .is_some_and(|sample| sample.position.is_some())
-        && is_fresh(source, now_epoch_ms)
+fn is_candidate(source: &OwnshipSourceStatus, policy: &OwnshipPolicy) -> bool {
+    source.auto_eligible
+        && source.has_live_position()
         && match mode_for_kind(source.source_kind) {
             OwnshipMode::Replay => policy.allow_auto_replay,
             OwnshipMode::Simulated => policy.allow_auto_simulated,
             OwnshipMode::Live | OwnshipMode::None => true,
         }
-}
-
-fn is_fresh(source: &OwnshipSourceStatus, now_epoch_ms: i64) -> bool {
-    if source.source_kind == OwnshipSourceKind::FlightPlanSimulator {
-        return true;
-    }
-    source
-        .last_received_time_epoch_ms
-        .is_some_and(|received| now_epoch_ms - received <= source.stale_after_ms)
 }
 
 fn mode_for_kind(kind: OwnshipSourceKind) -> OwnshipMode {
@@ -1115,15 +1242,9 @@ fn next_source_refresh_epoch_ms(sources: &[OwnshipSourceStatus]) -> Option<i64> 
         .filter(|source| {
             source.enabled
                 && !power_state_suspended(source.power_state)
-                && source.source_kind != OwnshipSourceKind::FlightPlanSimulator
                 && source.connection_state == SourceConnectionState::Connected
         })
-        .filter_map(|source| {
-            source
-                .last_received_time_epoch_ms
-                .and_then(|received| received.checked_add(source.stale_after_ms))
-                .and_then(|deadline| deadline.checked_add(1))
-        })
+        .filter_map(OwnshipSourceStatus::expiry_epoch_ms)
         .min()
 }
 
@@ -1266,12 +1387,7 @@ fn source_launcher_label(source: &OwnshipSourceStatus) -> String {
 }
 
 fn gps_launcher_label(source: &OwnshipSourceStatus) -> &'static str {
-    if source.connection_state == SourceConnectionState::Connected
-        && source
-            .latest_sample
-            .as_ref()
-            .is_some_and(|sample| sample.position.is_some())
-    {
+    if source.has_live_position() {
         "GPS"
     } else {
         "No GPS"
@@ -1495,9 +1611,12 @@ mod tests {
         );
 
         let resumed = set_source_power_paused(&paused, &source_id, false);
-        assert_eq!(resumed.resolved.mode, OwnshipMode::Live);
-        assert_eq!(resumed.controls.launcher_label, "GPS");
-        assert!(resumed.render.draw_aircraft);
+        assert!(!resumed.render.draw_aircraft);
+        assert_eq!(resumed.controls.launcher_label, "No GPS");
+        let fresh = push_sample(&resumed, sample_with_altitude("gps", 2_000, 2_000.0, None));
+        assert_eq!(fresh.resolved.mode, OwnshipMode::Live);
+        assert_eq!(fresh.controls.launcher_label, "GPS");
+        assert!(fresh.render.draw_aircraft);
     }
 
     #[test]
@@ -1588,6 +1707,96 @@ mod tests {
         );
         assert!(!stale.render.draw_aircraft);
         assert_eq!(stale.controls.next_refresh_epoch_ms, None);
+    }
+
+    #[test]
+    fn gnss_input_preserves_measurement_time_and_independent_fields() {
+        let mut raw = serde_json::json!({
+            "kind":"gnss","delivered_epoch_ms":500_000,"delivered_elapsed_ms":14_000,
+            "fix":{"source_id":"android-gps","fix_elapsed_ms":10_000,"callback_elapsed_ms":10_020,
+                   "fix_utc_epoch_ms":98_123_456,"latitude":47.67845,"longitude":-122.30912,
+                   "horizontal_accuracy_m":5.0,"ellipsoid_altitude_m":77.6,"ellipsoid_accuracy_m":1.0,
+                   "msl_altitude_m":100.34946,"msl_accuracy_m":0.64,"msl_from_geoid":false,
+                   "speed_mps":10.0,"bearing_deg":42.0,"mock":false}
+        });
+        let decode = |value: &serde_json::Value| {
+            SituationSample::from_native(&serde_json::from_value(value.clone()).unwrap())
+        };
+        let sample = decode(&raw).unwrap();
+        assert_eq!(sample.event_time_epoch_ms, 496_000);
+        assert_eq!(sample.received_time_epoch_ms, 500_000);
+        assert!((sample.altitude_msl_ft.unwrap() - 329.2305).abs() < 0.001);
+        assert_eq!(sample.vertical_accuracy_m, Some(0.64));
+        assert_eq!(sample.pressure_altitude_ft, None);
+        assert_eq!(sample.track_deg_true, Some(42.0));
+        assert_eq!(sample.heading_deg_true, None);
+        assert!((sample.ground_speed_kt.unwrap() - 19.43844).abs() < 0.0001);
+        let state = push_sample(&OwnshipState::default(), sample);
+        assert_eq!(state.controls.next_refresh_epoch_ms, Some(506_001));
+
+        // Missing MSL must not reuse the previous altitude or substitute HAE.
+        raw["fix"]["msl_altitude_m"] = serde_json::Value::Null;
+        raw["fix"]["fix_elapsed_ms"] = 10_010.into();
+        raw["fix"]["speed_mps"] = (-1).into();
+        let horizontal = decode(&raw).unwrap();
+        assert_eq!(horizontal.vertical_accuracy_m, None);
+        let state = push_sample(&state, horizontal);
+        assert!(state.render.draw_aircraft);
+        assert_eq!(state.render.altitude_msl_ft, None);
+        assert_eq!(state.render.speed_kt, None);
+        assert!(state.resolved.guidance_enabled);
+
+        for (field, invalid) in [
+            ("latitude", 91),
+            ("longitude", -181),
+            ("horizontal_accuracy_m", -1),
+            ("fix_elapsed_ms", 0),
+            ("fix_elapsed_ms", 10_021),
+            ("callback_elapsed_ms", 14_001),
+        ] {
+            let mut bad = raw.clone();
+            bad["fix"][field] = invalid.into();
+            assert!(decode(&bad).is_none(), "{field}={invalid}");
+        }
+    }
+
+    #[test]
+    fn delayed_device_fixes_do_not_extend_navigation_past_the_measurement_deadline() {
+        let mut fix = sample_with_altitude("gps", 1_000, 100.0, None);
+        fix.received_time_epoch_ms = 9_000;
+        let state = push_sample(&OwnshipState::default(), fix.clone());
+        assert!(state.render.draw_aircraft);
+        assert_eq!(state.controls.next_refresh_epoch_ms, Some(11_001));
+        let lost = refresh_at(&state, 11_001);
+        assert!(!lost.render.draw_aircraft);
+        assert!(!lost.resolved.sequencing_enabled);
+
+        // Even a newly delivered location is useless if it sat in a queue.
+        fix.event_time_epoch_ms = 2_000;
+        fix.received_time_epoch_ms = 16_000;
+        let late = push_sample(&lost, fix);
+        assert!(!late.render.draw_aircraft);
+        assert!(!late.resolved.guidance_enabled);
+        assert_eq!(late.controls.next_refresh_epoch_ms, None);
+        let recovered = push_sample(&late, sample_with_altitude("gps", 17_000, 500.0, None));
+        assert!(recovered.render.draw_aircraft);
+        assert_eq!(recovered.render.altitude_msl_ft, Some(500.0));
+        assert_eq!(
+            recovered.resolved.kinematics.unwrap().vertical_speed_fpm,
+            None
+        );
+    }
+
+    #[test]
+    fn out_of_order_device_fix_cannot_move_the_airplane_backwards() {
+        let current = sample_with_altitude("gps", 2_000, 100.0, None);
+        let mut previous = sample_with_altitude("gps", 1_000, 99.0, None);
+        previous.received_time_epoch_ms = 3_000;
+        previous.position.as_mut().unwrap().lat = 42.0;
+        let state = push_sample(&OwnshipState::default(), current.clone());
+        let next = push_sample(&state, previous);
+        assert_eq!(next.render.position, current.position);
+        assert_eq!(next.controls.next_refresh_epoch_ms, Some(12_001));
     }
 
     #[test]

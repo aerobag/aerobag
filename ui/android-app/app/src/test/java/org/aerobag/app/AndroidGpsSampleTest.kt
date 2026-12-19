@@ -5,12 +5,16 @@
 package org.aerobag.app
 
 import android.location.Location
+import android.location.LocationManager
 import androidx.core.location.LocationCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
-import org.aerobag.app.domain.LatLonPoint
-import org.aerobag.app.domain.OwnshipSourceKind
-import org.aerobag.app.domain.SituationSample
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.aerobag.app.generated.DeviceGnssFix
+import org.aerobag.app.generated.NativePositionInput
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -26,73 +30,98 @@ class AndroidGpsSampleTest {
     fun exportedAltitudeIsMslNotEllipsoidHeight() {
         // Pixel 8 readings that exposed the bug: 255 ft ellipsoid, 329 ft MSL.
         val sample = sample(ellipsoidM = 77.6, mslM = 100.34946, mslAccuracyM = 0.64f)
-        assertEquals(329.2305, requireNotNull(sample.altitudeMslFt), 0.001)
-        assertEquals(0.64, requireNotNull(sample.verticalAccuracyM), 0.0001)
-        assertNull(sample.pressureAltitudeFt)
+        assertEquals(100.34946, requireNotNull(sample.mslAltitudeM), 0.001)
+        assertEquals(0.64, requireNotNull(sample.mslAccuracyM), 0.0001)
+        assertEquals(77.6, requireNotNull(sample.ellipsoidAltitudeM), 0.001)
+        assertEquals(false, sample.mslFromGeoid)
     }
 
     @Test
     fun geoidSeparationIsNotAConstantSeattleOffset() {
         val sample = sample(ellipsoidM = 130.0, mslM = 100.0)
-        assertEquals(328.08399, requireNotNull(sample.altitudeMslFt), 0.001)
+        assertEquals(100.0, requireNotNull(sample.mslAltitudeM), 0.001)
     }
 
     @Test
-    fun ellipsoidOnlyFusedFixGetsGeoidCorrectedMslAltitude() {
+    fun ellipsoidOnlySatelliteFixGetsGeoidCorrectedMslAltitude() {
         val sample = sample(ellipsoidM = 77.6, mslM = null, mslAccuracyM = 0.64f)
         // Android's framework and backported geoid grids can differ slightly
         // from the phone's newer model; allow one metre, not ellipsoid height.
-        assertEquals(329.23, requireNotNull(sample.altitudeMslFt), 3.3)
-        assertEquals(LatLonPoint(47.67845, -122.30912), sample.position)
-        assertEquals(1_000L, sample.eventTimeEpochMs)
-        assertEquals(1_100L, sample.receivedTimeEpochMs)
+        assertEquals(100.35, requireNotNull(sample.mslAltitudeM), 1.0)
+        assertEquals(true, sample.mslFromGeoid)
+        assertEquals(77.6, requireNotNull(sample.ellipsoidAltitudeM), 0.001)
     }
 
     @Test
     fun missingMslAccuracyDoesNotReuseEllipsoidAccuracy() {
         val sample = sample(mslM = 100.0)
-        assertEquals(328.08399, requireNotNull(sample.altitudeMslFt), 0.001)
-        assertNull(sample.verticalAccuracyM)
+        assertEquals(100.0, requireNotNull(sample.mslAltitudeM), 0.001)
+        assertNull(sample.mslAccuracyM)
     }
 
     @Test
     fun zeroAndBelowSeaLevelAltitudesAreValid() {
         for (altitude in listOf(0.0, -100.0)) {
             val sample = sample(mslM = altitude)
-            assertEquals(altitude / 0.3048, requireNotNull(sample.altitudeMslFt), 0.001)
+            assertEquals(altitude, requireNotNull(sample.mslAltitudeM), 0.001)
         }
     }
 
     @Test
     fun suppliedMslDoesNotRequireEllipsoidAltitude() {
         val sample = sample(ellipsoidM = null, mslM = 100.0, mslAccuracyM = 2f)
-        assertEquals(328.08399, requireNotNull(sample.altitudeMslFt), 0.001)
-        assertEquals(2.0, requireNotNull(sample.verticalAccuracyM), 0.0)
+        assertEquals(100.0, requireNotNull(sample.mslAltitudeM), 0.001)
+        assertEquals(2.0, requireNotNull(sample.mslAccuracyM), 0.0)
     }
 
     @Test
     fun missingAltitudeDoesNotDiscardOtherNavigationMeasurements() {
         val sample = sample(ellipsoidM = null, mslM = null)
-        assertNull(sample.altitudeMslFt)
-        assertNull(sample.verticalAccuracyM)
+        assertNull(sample.mslAltitudeM)
+        assertNull(sample.mslAccuracyM)
         assertEquals(AndroidGpsSource.SourceId, sample.sourceId)
-        assertEquals(OwnshipSourceKind.DeviceGps, sample.sourceKind)
-        assertEquals(1_000L, sample.eventTimeEpochMs)
-        assertEquals(1_100L, sample.receivedTimeEpochMs)
-        assertEquals(LatLonPoint(47.67845, -122.30912), sample.position)
-        assertEquals(5.0, requireNotNull(sample.horizontalAccuracyM), 0.0)
-        assertEquals(42.0, requireNotNull(sample.trackDegTrue), 0.0)
-        assertEquals(42.0, requireNotNull(sample.headingDegTrue), 0.0)
-        assertEquals(19.43844, requireNotNull(sample.groundSpeedKt), 0.0001)
+        assertEquals(1_000L, sample.fixUtcEpochMs)
+        assertEquals(950L, sample.fixElapsedMs)
+        assertEquals(1_100L, sample.callbackElapsedMs)
+        assertEquals(47.67845, sample.latitude, 0.0)
+        assertEquals(-122.30912, sample.longitude, 0.0)
+        assertEquals(5.0, sample.horizontalAccuracyM, 0.0)
+        assertEquals(42.0, requireNotNull(sample.bearingDeg), 0.0)
+        assertEquals(10.0, requireNotNull(sample.speedMps), 0.0)
+        assertEquals(7, sample.satellitesUsed)
+        assertEquals(890L, sample.satelliteStatusElapsedMs)
+        val input: NativePositionInput = NativePositionInput.Gnss(1_200L, 9_000L, sample)
+        val wire = Json.parseToJsonElement(Json.encodeToString(input)).jsonObject
+        assertEquals("gnss", wire.getValue("kind").jsonPrimitive.content)
+        assertEquals("950", wire.getValue("fix").jsonObject.getValue("fix_elapsed_ms").jsonPrimitive.content)
+    }
+
+    @Test
+    fun preciseLookingEstimatesAreNotSatelliteFixes() {
+        val context = RuntimeEnvironment.getApplication()
+        for (name in listOf("fused", LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)) {
+            val location = Location(name).apply {
+                // A fresh-looking estimate on the taxiway, based on the PAE-SFO capture.
+                time = 1_797_033_960_110L
+                elapsedRealtimeNanos = 950_000_000L
+                latitude = 37.6168669
+                longitude = -122.372186
+                accuracy = 52.368f
+                verticalAccuracyMeters = 4.876f
+                LocationCompat.setMslAltitudeMeters(this, 2036.64)
+            }
+            assertNull(location.toGnssFix(context, 1_100L, null))
+        }
     }
 
     private fun sample(
         ellipsoidM: Double? = 77.6,
         mslM: Double?,
         mslAccuracyM: Float? = null,
-    ): SituationSample {
-        val location = Location("fused").apply {
+    ): DeviceGnssFix {
+        val location = Location(LocationManager.GPS_PROVIDER).apply {
             time = 1_000L
+            elapsedRealtimeNanos = 950_000_000L
             latitude = 47.67845
             longitude = -122.30912
             accuracy = 5f
@@ -105,7 +134,7 @@ class AndroidGpsSampleTest {
             if (mslAccuracyM != null) LocationCompat.setMslAltitudeAccuracyMeters(this, mslAccuracyM)
         }
         return runBlocking(Dispatchers.IO) {
-            location.toSituationSample(RuntimeEnvironment.getApplication(), 1_100L)
+            requireNotNull(location.toGnssFix(RuntimeEnvironment.getApplication(), 1_100L, SatelliteStatus(890L, 7)))
         }
     }
 }

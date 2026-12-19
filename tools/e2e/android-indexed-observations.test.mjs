@@ -19,7 +19,7 @@ import {
 import { createJourneyRuntime } from "./release-journey-runtime.mjs";
 import { seekReceiverReplay, selectAndroidSettingsSliderStop, selectTrayOptionMatching } from "./release-journey-implementations.mjs";
 import { androidTag, queryAndroidExactProjection, queryAndroidSemanticNodes, rectOfBounds,
-  clickAndroidSemanticNode, androidSemanticTargetStateMatches, androidSemanticReadinessStateMatches,
+  clickAndroidSemanticNode, dragAndroidSemanticNode, androidSemanticTargetStateMatches, androidSemanticReadinessStateMatches,
   androidFailureResult,
 } from "./android-harness.mjs";
 import { chooseUnobscuredMapPoint } from "./gesture-geometry.mjs";
@@ -93,17 +93,78 @@ function device() {
     source.indexOf("function activateAndroidSemanticTag("), source.indexOf("export function androidPageIdFromStartupStateTag("),
   ).trim()})`, context);
   const driver = new AndroidSemanticJourneyDriver("no-device", {});
-  for (const name of ["readAction", "performAction", "readScalarProjection", "readProjection", "scanProjection", "revealProjectionMatching", "readElement", "readPage", "readPageRoot", "revealElement", "findMapInspectionPoint", "readMapInteractionSnapshot", "setProgress"]) {
+  for (const name of ["readAction", "performAction", "readScalarProjection", "readProjection", "scanProjection", "revealProjectionMatching", "readElement", "readPage", "readPageRoot", "revealElement", "findMapInspectionPoint", "readMapInteractionSnapshot", "setProgress", "drag"]) {
     driver[name] = runInNewContext(`({ ${AndroidSemanticJourneyDriver.prototype[name]} }).${name}`, context);
   }
   return {
-    driver, snapshots, requests,
+    driver, snapshots, requests, context,
     respondWith(value) { responseOverride = value; },
     onTraversal(callback) { context.scrollUntilTag = callback; },
     onTap(callback) { context.clickAndroidSemanticNode = callback; },
     onProgress(callback) { context.setAndroidSemanticProgress = callback; },
   };
 }
+
+test("a slow initial touch cannot consume a shared drag's movement", async () => {
+  const { driver, context } = device();
+  const ready = { test_id: "parity:airport-info-modal:KSEA", enabled: true,
+    bounds: "[0,419][1080,2110]", semantic_path: "projection-provider:process:226" };
+  let position = 0, inputs = 0;
+  // Android 14 InputShellCommand.sendSwipe starts its deadline before synchronous
+  // DOWN injection. Model a 900 ms delivery stall: its 650 ms move loop is skipped.
+  context.swipe = (_serial, _x1, y1, _x2, y2, duration) => {
+    inputs++;
+    const downDeliveryMs = 900;
+    if (downDeliveryMs < duration) position += y1 - y2;
+  };
+  context.dragAndroidSemanticNode = (_serial, tag, bounds, evidence, path) => {
+    inputs++;
+    assert.equal(tag, ready.test_id);
+    assert.equal(bounds, ready.bounds);
+    assert.equal(evidence, ready.semantic_path);
+    // One complete gesture is queued before waiting for delivery. Target-thread
+    // latency can delay consumption but cannot remove the movement from it.
+    assert.equal(path.startX, 810);
+    assert.equal(path.endX, 810);
+    position += path.startY - path.endY;
+  };
+  await driver.drag("airport-info-modal:KSEA", { x: 0, y: -500 }, ready);
+  assert.equal(position, 500, "the drag must include movement despite delayed DOWN delivery");
+  assert.equal(inputs, 1, "no repeated gesture to hide lost input");
+  await assert.rejects(driver.drag("another-surface", { x: 0, y: -500 }, ready), /matching readiness/);
+  assert.equal(inputs, 1);
+});
+
+test("physical drags encode the target and whole path once and propagate delivery failures", () => {
+  let response = { status: 0, stdout: "ok\n", stderr: "" };
+  const calls = [];
+  const drag = runInNewContext(`(${dragAndroidSemanticNode})`, {
+    URLSearchParams,
+    requiredSemanticDriver: () => ({ port: 19191 }),
+    semanticDriverActionRequest: (port, path) => { calls.push({ port, path }); return response; },
+  });
+  const send = () => drag("no-device", "parity:airport-info-modal:KSEA", "[0,419][1080,2110]",
+    "projection-provider:process:226", { startX: 810, startY: 1636.52, endX: 810, endY: 1136.52 });
+  send();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].port, 19191);
+  const url = new URL(calls[0].path, "http://driver");
+  assert.equal(url.pathname, "/drag");
+  assert.deepEqual(Object.fromEntries(url.searchParams), {
+    tag: "parity:airport-info-modal:KSEA", bounds: "[0,419][1080,2110]", path: "projection-provider:process:226",
+    start_x: "810", start_y: "1636.52", end_x: "810", end_y: "1136.52",
+  });
+  for (const failure of [
+    { status: 22, stdout: "physical drag target rejected", stderr: "" },
+    { status: 22, stdout: "Physical gesture was rejected, canceled, or not delivered", stderr: "" },
+    { status: 28, stdout: "", stderr: "transport timed out" },
+  ]) {
+    response = failure;
+    const before = calls.length;
+    assert.throws(send, /Android physical drag failed/);
+    assert.equal(calls.length, before + 1, "failed input must not be retried");
+  }
+});
 
 for (const intent of ["select", "activate"]) {
   for (const change of ["selected", "checked", "enabled", "identity", "lost-click"]) {
@@ -521,7 +582,7 @@ test("map gesture geometry bypasses the tree without ignoring controls or stale 
 test("provider-only batch requests bypass the server's accessibility queue and fallback", () => {
   const service = readFileSync(new URL("../../ui/android-app/app/src/androidTest/java/org/aerobag/app/e2e/SemanticDriverService.java", import.meta.url), "utf8");
   const lock = service.slice(service.indexOf("private static boolean requiresSerializedAccessibility"), service.indexOf("private void handleSetText"));
-  assert.match(lock, /"\/exact-projection"\.equals\(endpoint\) \|\| "\/query"\.equals\(endpoint\) \|\| "\/scroll"\.equals\(endpoint\) \|\| "\/set-progress"\.equals\(endpoint\)\) \{\s*return false/);
+  assert.match(lock, /"\/exact-projection"\.equals\(endpoint\) \|\| "\/query"\.equals\(endpoint\) \|\| "\/scroll"\.equals\(endpoint\) \|\| "\/drag"\.equals\(endpoint\) \|\| "\/set-progress"\.equals\(endpoint\)\) \{\s*return false/);
   const handler = service.slice(service.indexOf("private void handleQuery"), service.indexOf("private void handleExactProjection"));
   assert.match(handler, /providerProjectionPrefix\(tag\)/);
   assert.match(handler, /providerProjection\(tag, false\)/);

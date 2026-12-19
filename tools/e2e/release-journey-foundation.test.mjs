@@ -4431,7 +4431,7 @@ test("Android semantic taps validate current controls before one timed input ges
   assert.match(click, /if \(!refreshed\) continue/);
   assert.match(service, /new GestureDescription\.StrokeDescription\(path, 0, 80\)/);
   assert.match(service, /dispatchGesture/);
-  const delivery = service.slice(service.indexOf("private boolean dispatchTapGesture"), service.indexOf("private void handleScroll"));
+  const delivery = service.slice(service.indexOf("private boolean dispatchTapGesture"), service.indexOf("private void handleDrag"));
   assert.match(delivery, /delivery\.await\(dispatchGesture/);
   assert.match(delivery, /GestureDelivery extends GestureResultCallback/);
   assert.match(delivery, /onCompleted[\s\S]*delivered = true/);
@@ -5151,8 +5151,13 @@ test("Android semantic actions retry only an explicit busy non-delivery", () => 
   assert.doesNotMatch(actionRequest, /semanticDriverRequestTimedOut/);
   assert.equal(
     (harness.match(/semanticDriverActionRequest\((?:state\.port|port),/g) ?? []).length,
-    3,
+    4,
   );
+
+  const drag = harness.slice(harness.indexOf("export function dragAndroidSemanticNode"),
+    harness.indexOf("export function waitForAndroidSemanticEvent"));
+  assert.equal((drag.match(/semanticDriverActionRequest\(state\.port, `\/drag\?/g) ?? []).length, 1);
+  assert.doesNotMatch(drag, /while|for\s*\(/);
 
   const requests = [];
   const responses = [
@@ -5282,10 +5287,10 @@ test("Android semantic driver rejects stale protocol artifacts before a journey"
     new URL("../ci/verify_release_e2e_apps.py", import.meta.url),
     "utf8",
   );
-  assert.match(harness, /aerobag-semantic-driver\/33/);
-  assert.match(service, /aerobag-semantic-driver\/33/);
-  assert.match(bundleBuilder, /aerobag-semantic-driver\/33/);
-  assert.match(bundleVerifier, /aerobag-semantic-driver\/33/);
+  assert.match(harness, /aerobag-semantic-driver\/34/);
+  assert.match(service, /aerobag-semantic-driver\/34/);
+  assert.match(bundleBuilder, /aerobag-semantic-driver\/34/);
+  assert.match(bundleVerifier, /aerobag-semantic-driver\/34/);
   assert.match(harness, /semantic driver protocol mismatch/);
 });
 

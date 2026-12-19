@@ -9,6 +9,7 @@ import org.aerobag.app.E2eProjectionRegistry
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Rect
+import android.graphics.PathMeasure
 import android.os.Handler
 import android.view.accessibility.AccessibilityWindowInfo
 import org.json.JSONArray
@@ -20,12 +21,15 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowContentResolver
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
 import java.util.concurrent.Executors
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], shadows = [SemanticDriverObservationTest.ImeProbe::class, SemanticDriverObservationTest.GestureProbe::class])
@@ -39,6 +43,7 @@ class SemanticDriverObservationTest {
         ImeProbe.reads = 0
         ImeProbe.ready = true
         GestureProbe.gestures.clear()
+        GestureProbe.deliver = { gesture, callback -> callback?.onCompleted(gesture); true }
         driver = Robolectric.buildService(SemanticDriverService::class.java).create().get()
         ReflectionHelpers.setField(driver, "providerQueryTimeoutExecutor", timer)
         val provider = Robolectric.buildContentProvider(E2eProjectionProvider::class.java).create().get()
@@ -169,16 +174,99 @@ class SemanticDriverObservationTest {
         assertTrue(GestureProbe.gestures.isEmpty())
     }
 
+    private fun drag(tag: String, evidence: String, endY: Float = 25f): Boolean =
+        ReflectionHelpers.callInstanceMethod(driver, "dragRenderedSurface",
+            ClassParameter.from(String::class.java, tag),
+            ClassParameter.from(Rect::class.java, Rect(20, 20, 60, 60)),
+            ClassParameter.from(String::class.java, evidence),
+            ClassParameter.from(Float::class.javaPrimitiveType, 50f),
+            ClassParameter.from(Float::class.javaPrimitiveType, 55f),
+            ClassParameter.from(Float::class.javaPrimitiveType, 50f),
+            ClassParameter.from(Float::class.javaPrimitiveType, endY))
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun dragSubmitsTheWholePathWithoutReadingTheAccessibilityTree() {
+        val tag = "parity:test-scroll"
+        publish(tag, "enabled:true:window-focus:true")
+        assertTrue(drag(tag, read(tag).getJSONObject(0).getString("semantic-path")))
+        val gesture = GestureProbe.gestures.single()
+        assertEquals(1, gesture.strokeCount)
+        val stroke = gesture.getStroke(0)
+        assertEquals(650L, stroke.duration)
+        val measure = PathMeasure(stroke.path, false)
+        val position = FloatArray(2)
+        measure.getPosTan(0f, position, null)
+        assertArrayEquals(floatArrayOf(50f, 55f), position, 0.01f)
+        measure.getPosTan(measure.length, position, null)
+        assertArrayEquals(floatArrayOf(50f, 25f), position, 0.01f)
+        assertEquals(0, ImeProbe.reads)
+    }
+
+    @Test fun dragWaitsForDeliveryAfterDispatchAcceptsTheGesture() {
+        val tag = "parity:test-scroll"
+        publish(tag, "enabled:true:window-focus:true")
+        val evidence = read(tag).getJSONObject(0).getString("semantic-path")
+        val submitted = CountDownLatch(1)
+        lateinit var callback: AccessibilityService.GestureResultCallback
+        GestureProbe.deliver = { _, result -> callback = result!!; submitted.countDown(); true }
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val result = executor.submit<Boolean> { drag(tag, evidence) }
+            assertTrue(submitted.await(1, TimeUnit.SECONDS))
+            assertFalse("dispatch acceptance is not delivery", result.isDone)
+            val gesture = GestureProbe.gestures.single()
+            callback.onCompleted(gesture)
+            assertTrue(result.get(1, TimeUnit.SECONDS))
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test fun dragRejectsInvalidGeometryAndStaleOrUnmountedTargetsWithoutInput() {
+        val tag = "parity:test-scroll"
+        val state = "enabled:true:window-focus:true"
+        publish(tag, state)
+        val evidence = read(tag).getJSONObject(0).getString("semantic-path")
+        assertFalse(drag(tag, evidence, Float.NaN))
+        assertFalse(drag(tag, evidence, 15f))
+        for (unready in listOf("enabled:false:window-focus:true", "enabled:true:window-focus:false")) {
+            publish(tag, unready)
+            assertFalse(drag(tag, read(tag).getJSONObject(0).getString("semantic-path")))
+        }
+        E2eProjectionRegistry.remove(tag, owner)
+        assertFalse(drag(tag, evidence))
+        publish(tag, state)
+        assertFalse(drag(tag, evidence))
+        E2eProjectionRegistry.publish(tag, state, owner, "[80,20][120,60]")
+        assertFalse(drag(tag, read(tag).getJSONObject(0).getString("semantic-path")))
+        assertTrue(GestureProbe.gestures.isEmpty())
+    }
+
+    @Test fun rejectedOrCancelledDragsFailWithoutRetryingInput() {
+        val tag = "parity:test-scroll"
+        publish(tag, "enabled:true:window-focus:true")
+        val evidence = read(tag).getJSONObject(0).getString("semantic-path")
+        GestureProbe.deliver = { _, _ -> false }
+        assertThrows(RuntimeException::class.java) { drag(tag, evidence) }
+        assertEquals(1, GestureProbe.gestures.size)
+        GestureProbe.deliver = { gesture, callback -> callback?.onCancelled(gesture); true }
+        assertThrows(RuntimeException::class.java) { drag(tag, evidence) }
+        assertEquals(2, GestureProbe.gestures.size)
+    }
+
     @Implements(AccessibilityService::class)
     class GestureProbe {
-        companion object { val gestures = mutableListOf<GestureDescription>() }
+        companion object {
+            val gestures = mutableListOf<GestureDescription>()
+            lateinit var deliver: (GestureDescription, AccessibilityService.GestureResultCallback?) -> Boolean
+        }
         @Implementation fun getWindows(): List<AccessibilityWindowInfo> =
-            error("Progress input must not wait for an accessibility-tree round trip")
+            error("Rendered input must not wait for an accessibility-tree round trip")
         @Implementation fun dispatchGesture(gesture: GestureDescription,
             callback: AccessibilityService.GestureResultCallback?, handler: Handler?): Boolean {
             gestures.add(gesture)
-            callback?.onCompleted(gesture)
-            return true
+            return deliver(gesture, callback)
         }
     }
 

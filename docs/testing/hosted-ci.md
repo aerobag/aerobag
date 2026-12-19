@@ -33,6 +33,40 @@ when a newer push canceled its predecessor. Do not call a repeated application
 timeout an infrastructure flake without examining its retained action/rendering
 evidence. This does not add a second full qualification wait before staging.
 
+## Airport-Info Drag Delivery (December 16)
+
+Run [49885059096](https://github.com/aerobag/aerobag/actions/runs/49885059096)
+failed Android shard `s2` in `shared.airport-info`: one shell swipe returned
+after 756 ms, but the scroll position never changed within the existing
+five-second completion budget. Both archived client and server were
+`9e446b975b895c66a10913ec963b20e67ee89e86`. Later runs of that same revision
+passed without a code fix. The first failure's thread dump shows the app main
+thread waiting for RenderThread, which was waiting for an emulator graphics
+response during buffer creation. It establishes the blocker at capture time,
+not when the initial touch was delivered.
+
+Android 14's [shell swipe implementation](https://github.com/aosp-mirror/platform_frameworks_base/blob/android-14.0.0_r1/services/core/java/com/android/server/input/InputShellCommand.java)
+starts its duration before synchronously delivering DOWN. If that delivery
+consumes the duration, it skips every MOVE and sends only DOWN/UP. The shared
+Android drag now uses the test driver's `dispatchGesture`, as physical taps
+and scrolling already do: submit the complete path, then await its delivery
+callback. It revalidates the rendered target's identity, geometry and input
+readiness before dispatch. The gesture remains 650 ms, semantic completion
+remains a separate check, and rejected/canceled gestures fail without retry.
+Driver protocol 34 is required. Airport-info completion now retains its raw
+scroll projection on failure instead of replacing unchanged positions with null.
+
+The controlled JavaScript regression models a 900 ms DOWN-delivery stall and
+fails with the old driver. Native tests exercise complete path submission,
+delayed completion, cancellation/rejection, stale/unmounted targets and invalid
+coordinates. This repairs a concrete lost-input mechanism consistent with the
+failure; it does not establish that the emulator graphics stall itself is fixed.
+Focused real runs pass airport-info on Android and desktop Chrome, plus Android
+chart panning and plate operation. These use the failed run's application and
+fixture with the rebuilt driver; the APK was locally re-signed to share the
+driver's test identity, with every application payload verified unchanged.
+Original artifacts and local evidence are under `/tmp/aerobag-ci-49885059096`.
+
 ## Robolectric SDK Downloads (December 12)
 
 Follow-up [CI run 48936962404](https://github.com/aerobag/aerobag/actions/runs/48936962404)

@@ -2450,8 +2450,9 @@ async function airportInfo(runtime) {
     ),
     complete: async () => {
       const id = projectionId((await runtime.driver.readProjection("parity:airport-info-scroll:"))[0]);
-      return id && id !== initialScroll ? id : null;
+      return id;
     },
+    completionSatisfied: id => Boolean(id && id !== initialScroll),
   });
   runtime.check("airport-info.scroll", Boolean(scrolled), `${initialScroll} -> ${scrolled}`);
   const complex = (await runtime.driver.readProjection("airport-info-runways:complex:true:"))[0];

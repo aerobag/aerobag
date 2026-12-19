@@ -50,7 +50,7 @@ public final class SemanticDriverService extends AccessibilityService {
     private static final String LOG_TAG = "AerobagSemanticDriver";
     private static final String TARGET_PACKAGE = "org.aerobag.app";
     private static final int DRIVER_PORT = 19_191;
-    private static final String DRIVER_PROTOCOL = "aerobag-semantic-driver/33";
+    private static final String DRIVER_PROTOCOL = "aerobag-semantic-driver/34";
     private static final long PROVIDER_QUERY_TIMEOUT_MS = 500;
     private static final long SLOW_PROVIDER_QUERY_MS = 100;
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -215,6 +215,9 @@ public final class SemanticDriverService extends AccessibilityService {
                 case "/scroll":
                     handleScroll(socket, path);
                     return;
+                case "/drag":
+                    handleDrag(socket, path);
+                    return;
                 default:
                     respond(
                         socket.getOutputStream(),
@@ -255,7 +258,7 @@ public final class SemanticDriverService extends AccessibilityService {
 
     private static boolean isSemanticEndpoint(String endpoint) {
         return switch (endpoint) {
-            case "/dump", "/query", "/exact-projection", "/set-text", "/set-progress", "/tap", "/scroll" ->
+            case "/dump", "/query", "/exact-projection", "/set-text", "/set-progress", "/tap", "/scroll", "/drag" ->
                 true;
             default -> false;
         };
@@ -264,7 +267,7 @@ public final class SemanticDriverService extends AccessibilityService {
     private static boolean requiresSerializedAccessibility(String endpoint, String path) {
         if (!isSemanticEndpoint(endpoint)) return false;
         Map<String, String> query = queryOf(path);
-        if ("/exact-projection".equals(endpoint) || "/query".equals(endpoint) || "/scroll".equals(endpoint) || "/set-progress".equals(endpoint)) {
+        if ("/exact-projection".equals(endpoint) || "/query".equals(endpoint) || "/scroll".equals(endpoint) || "/drag".equals(endpoint) || "/set-progress".equals(endpoint)) {
             return false;
         }
         if ("/tap".equals(endpoint) &&
@@ -429,6 +432,41 @@ public final class SemanticDriverService extends AccessibilityService {
                 throw new IllegalStateException("Physical gesture delivery interrupted", error);
             }
         }
+    }
+
+    private void handleDrag(Socket socket, String request) throws IOException {
+        Map<String, String> query = queryOf(request);
+        boolean delivered = dragRenderedSurface(
+            query.getOrDefault("tag", ""), parseBounds(query.getOrDefault("bounds", "")),
+            query.getOrDefault("path", ""),
+            Float.parseFloat(query.getOrDefault("start_x", "NaN")),
+            Float.parseFloat(query.getOrDefault("start_y", "NaN")),
+            Float.parseFloat(query.getOrDefault("end_x", "NaN")),
+            Float.parseFloat(query.getOrDefault("end_y", "NaN"))
+        );
+        respondAction(socket, delivered, "physical drag target rejected\n");
+    }
+
+    private boolean dragRenderedSurface(String tag, Rect bounds, String evidence,
+        float startX, float startY, float endX, float endY) {
+        if (bounds == null || bounds.isEmpty() || !Float.isFinite(startX) || !Float.isFinite(startY) ||
+            !Float.isFinite(endX) || !Float.isFinite(endY) ||
+            !bounds.contains((int) startX, (int) startY) || !bounds.contains((int) endX, (int) endY) ||
+            !physicalDisplayBounds().contains((int) startX, (int) startY) ||
+            !physicalDisplayBounds().contains((int) endX, (int) endY) ||
+            renderedTapBounds(tag, bounds, evidence) == null) return false;
+        Path path = new Path();
+        path.moveTo(startX, startY); path.lineTo(endX, endY);
+        // Queue the whole gesture before waiting. A shell swipe measures its
+        // duration across synchronous DOWN delivery, so a slow frame can consume
+        // the entire move loop and turn it into DOWN followed immediately by UP.
+        GestureDescription gesture = new GestureDescription.Builder()
+            .addStroke(new GestureDescription.StrokeDescription(path, 0, 650)).build();
+        GestureDelivery delivery = new GestureDelivery();
+        Log.i(LOG_TAG, "physical drag requested tag=" + tag);
+        delivery.await(dispatchGesture(gesture, delivery, new android.os.Handler(android.os.Looper.getMainLooper())));
+        Log.i(LOG_TAG, "physical drag delivered tag=" + tag);
+        return true;
     }
 
     private void handleScroll(Socket socket, String path) throws IOException {

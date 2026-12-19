@@ -9,13 +9,14 @@ import { readFileSync, writeFileSync } from "node:fs";
 import {
   adb, androidImeShown, androidNodeLabel, androidTag, androidResumedActivityFromDumpsys, clickAndroidSemanticNode,
   captureAndroidThreadStacks,
+  dragAndroidSemanticNode,
   displayBoundsFromXml, dumpAndroid, findNode, findNodes, focusAndroidSemanticNode,
   readAndroidScrollSurface, pressKey, rectOfBounds, screencapPng,
   queryAndroidSemanticNodes, scrollAndroidAndAwait, setAndroidSemanticText,
   setAndroidSemanticProgress,
   queryAndroidExactProjection, queryAndroidStartupProjection,
   semanticProjectionFields,
-  scrollUntilTag, scrollUntilTagPrefix, swipe,
+  scrollUntilTag, scrollUntilTagPrefix,
   scrollHorizontallyUntilTag, waitFor, waitForAndroidSemanticEvent,
 } from "./android-harness.mjs";
 import {
@@ -1319,7 +1320,8 @@ export class AndroidSemanticJourneyDriver extends SemanticJourneyDriver {
     const startY = bounds.top + bounds.height * 0.72;
     const endX = Math.max(bounds.left + 8, Math.min(bounds.right - 8, startX + x));
     const endY = Math.max(bounds.top + 8, Math.min(bounds.bottom - 8, startY + y));
-    swipe(this.serial, startX, startY, endX, endY, 650);
+    dragAndroidSemanticNode(this.serial, semanticTag, readyElement.bounds, readyElement.semantic_path,
+      { startX, startY, endX, endY });
     return { startX, startY, endX, endY };
   }
 

@@ -61,8 +61,8 @@ use preprocessor_resource_index::{
 };
 use preprocessor_tpp::{
     assemble_package_region_from_sources, plan_package_region_from_members, plan_tpp_region_render,
-    render_tpp_unit, tpp_prefetch_requests, write_tpp_thumbnail_from_source, TppPackagePlan,
-    TppRegionRenderPlan, TppRenderUnitPlan, TppThumbnailPlan,
+    render_tpp_unit, write_tpp_thumbnail_from_source, AirportDiagramReport, RunwaySurvey,
+    TppPackagePlan, TppRegionRenderPlan, TppRenderUnitPlan, TppThumbnailPlan,
 };
 use preprocessor_vectors::{
     build_vectors_dataset, expanded_union_polygon_from_closed_ring, simplify_closed_ring,
@@ -892,6 +892,7 @@ enum ScheduledTaskKind {
 #[derive(Debug, Clone)]
 enum TaskValue {
     TppSubgraphHit(CachedTppSubgraph),
+    BaseData(BaseData),
     None,
     ChartFetch {
         record: NodeRecord,
@@ -942,6 +943,7 @@ enum TaskValue {
 #[derive(Debug, Clone)]
 enum ProductTaskValue {
     TppSubgraphHit(CachedTppSubgraph),
+    BaseData(BaseData),
     None,
     SourceUrls {
         dir: PathBuf,
@@ -1084,15 +1086,16 @@ const WATER_MASK_BUILD_WEIGHT: usize = 4 * SCHEDULER_WEIGHT_SCALE;
 const TPP_RENDER_UNIT_WEIGHT: usize = 2;
 const TPP_THUMBNAIL_WEIGHT: usize = 2;
 const TPP_CACHE_LAYOUT_VERSION: &str = "v2-cache-nodes";
-const TPP_FETCH_NODE_VERSION: &str = "v2-source-content-fingerprint";
+const TPP_FETCH_NODE_VERSION: &str = "v3-faa-sources-only";
 // TPP plan/render/package work is expensive enough that broad source-file hashes
 // are too costly. These versions cover the Rust TPP implementation and shared
 // output-affecting helpers it calls; bump them when those output semantics
 // change. Do not add broad helper-crate hashes to TPP node inputs for logging or
 // subprocess-runner changes.
-const TPP_PLAN_NODE_VERSION: &str = "v4-cardinal-text-orientation-faa-deletion-encodings";
+const TPP_PLAN_NODE_VERSION: &str = "v5-per-pdf-airport-diagrams";
 const TPP_RENDER_NODE_VERSION: &str = "v3-per-output-render-nodes";
-const TPP_RENDER_ASSEMBLE_NODE_VERSION: &str = "v2-source-map-assemble";
+const TPP_RENDER_ASSEMBLE_NODE_VERSION: &str = "v3-airport-diagram-audit";
+const TPP_DIAGRAM_AUDIT: &str = "airport-diagram-audit.json";
 const TPP_PACKAGE_NODE_VERSION: &str = "v4-per-thumbnail-nodes-faa-deletion-encodings";
 const TPP_THUMBNAIL_NODE_VERSION: &str = "v1-source-png-thumbnail";
 const STATIC_SOURCE_FETCH_NODE_VERSION: &str = "v2-source-content-fingerprint";
@@ -1160,11 +1163,11 @@ pub fn explain_product_build(config: &ProductBuildConfig) -> anyhow::Result<Stri
         lines.push(format!("  charts-{family}"));
     }
     lines.push("  csup".to_string());
+    lines.push("  data-input-staging".to_string());
+    lines.push("  data-base".to_string());
     for region in Region::ALL.iter() {
         lines.push(format!("  tpp-{}", region.code().to_ascii_lowercase()));
     }
-    lines.push("  data-input-staging".to_string());
-    lines.push("  data-base".to_string());
     lines.push("  data".to_string());
     lines.push("  vectors".to_string());
     lines.push("  resource-index".to_string());
@@ -5052,7 +5055,9 @@ mod tests {
     fn build_status_html_includes_cycle_products() {
         let temp = tempdir().unwrap();
         let root = temp.path();
-        let cycle_bundle = BundleManifest {
+        let tpp_contract = product_contract_id_for_family("tpp").unwrap();
+        let tpp_id = format!("NW_TPP_{}", contract_artifact_version(tpp_contract, "2604"));
+        let mut cycle_bundle = BundleManifest {
             schema_version: BUNDLE_SCHEMA_VERSION,
             bundle_id: "cycle_2604_01".to_string(),
             bundle_type: "cycle".to_string(),
@@ -5091,6 +5096,13 @@ mod tests {
             }],
             ancillary: vec![],
         };
+        cycle_bundle.packages.push(BundlePackageArtifact {
+            id: tpp_id.clone(),
+            cycle: Some("2604".to_string()),
+            filename: format!("{tpp_id}_deadbeef.zip"),
+            relative_path: format!("{tpp_id}_deadbeef.zip"),
+            ..bundle_package("tpp", Some("nw"))
+        });
         fs::write(
             root.join("bundle_cycle_2604_01_test.json"),
             serde_json::to_vec_pretty(&cycle_bundle).unwrap(),
@@ -5098,7 +5110,7 @@ mod tests {
         .unwrap();
         let current = CurrentArtifactsManifest {
             schema_version: CURRENT_SCHEMA_VERSION,
-            contracts: test_contracts(&[("nav-db", NAV_DB_CONTRACT_ID)]),
+            contracts: test_contracts(&[("nav-db", NAV_DB_CONTRACT_ID), ("tpp", tpp_contract)]),
             artifact_roots: CurrentArtifactRoots {
                 packaged: "packaged/".to_string(),
                 unpacked: "unpacked/".to_string(),
@@ -5150,6 +5162,15 @@ mod tests {
                         expected: None,
                         actual: None,
                     },
+                    BuildDiagnosticEntry {
+                        product: tpp_id.clone(),
+                        cycle: Some("2604".into()),
+                        severity: "WARNING".into(),
+                        code: "airport_diagram_unverified".into(),
+                        message: "SEA TEST.PDF: published without ownship overlay".into(),
+                        expected: None,
+                        actual: None,
+                    },
                 ],
             })
             .unwrap(),
@@ -5158,7 +5179,7 @@ mod tests {
         fs::write(root.join("bundle_cycle_stale_empty.json"), []).unwrap();
 
         let status = build_status_document(root, &current_path).unwrap();
-        assert_eq!(status.products.len(), 1);
+        assert_eq!(status.products.len(), 2);
         assert_eq!(status.warnings.len(), 1);
         assert_eq!(status.warnings[0].code, "invalid_public_bundle_manifest");
         assert!(status
@@ -5187,7 +5208,11 @@ mod tests {
             ))
         );
         assert_eq!(facts.build.status, "pass");
-        assert_eq!(facts.products.len(), 1);
+        assert_eq!(facts.products.len(), 2);
+        assert_eq!(facts.products[1].product_id, tpp_id);
+        assert_eq!(facts.products[1].error_count, 0);
+        assert_eq!(facts.products[1].warning_count, 1);
+        assert_eq!(facts.products[1].diagnostics.other_warning_count, 1);
         assert_eq!(
             facts.products[0].product_id,
             format!("NAV_DB_{NAV_DB_CONTRACT_ID}_2604_01")

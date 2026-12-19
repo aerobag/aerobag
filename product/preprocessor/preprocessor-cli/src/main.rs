@@ -77,7 +77,7 @@ fn long_usage() -> &'static str {
   preprocessor-cli package-regions --family <sec|tac|enr-l|enr-h> --work-dir <path>
   preprocessor-cli run-native-chart --family <sec|tac|enr-l|enr-h> --source-repo <path> --run-root <path> --cpu-jobs <count> [--prefetch-source-urls <path>] [--fetch-jobs <count>]
   preprocessor-cli run-native-csup --source-repo <path> --run-root <path> [--prefetch-source-urls <path>] [--fetch-jobs <count>]
-  preprocessor-cli run-native-tpp --region <AK|PAC|NW|SW|NC|EC|SC|NE|SE> --source-repo <path> --run-root <path> [--prefetch-source-urls <path>] [--fetch-jobs <count>]
+  preprocessor-cli run-native-tpp --region <AK|PAC|NW|SW|NC|EC|SC|NE|SE> --source-repo <path> --run-root <path> --survey-db <intermediate-sqlite.db> [--prefetch-source-urls <path>] [--fetch-jobs <count>]
   preprocessor-cli build-data --input-dir <path> --output-dir <path> --manifest-version <cycle> [--resource-index-output <path>] [--chart-source <family-id>:<package_outputs_jsonl>:<asset_root>:<package_root>:<unpack_source_root>]... [--tpp-source <package_outputs_jsonl>:<asset_root>:<package_root>:<unpack_source_root>]... [--csup-source <package_outputs_jsonl>:<asset_root>:<package_root>:<unpack_source_root>]...
   preprocessor-cli audit-procedure-geometry --main-db <path> [--airport <id>] [--procedure <id>] [--transition <id>]
   preprocessor-cli build-vectors --main-db <path> --output-dir <path> --version-label <label> [--data-input-dir <path>] [--weather-camera-inventory <path>] [--include-class-e-airspace]
@@ -2170,6 +2170,7 @@ fn main() -> anyhow::Result<()> {
             println!("work_dir {}", result.work_dir.display());
         }
         Some("run-native-tpp") => {
+            let mut survey_db = None;
             if args.get(2).map(String::as_str) != Some("--region")
                 || args.get(4).map(String::as_str) != Some("--source-repo")
                 || args.get(6).map(String::as_str) != Some("--run-root")
@@ -2196,6 +2197,10 @@ fn main() -> anyhow::Result<()> {
             let mut index = 8;
             while index < args.len() {
                 match args.get(index).map(String::as_str) {
+                    Some("--survey-db") => {
+                        survey_db = args.get(index + 1).map(PathBuf::from);
+                        index += 2;
+                    }
                     Some("--prefetch-source-urls") => {
                         prefetch_source_urls = Some(PathBuf::from(
                             args.get(index + 1)
@@ -2217,6 +2222,7 @@ fn main() -> anyhow::Result<()> {
             }
             let result = run_native_tpp(&NativeTppRunRequest {
                 region,
+                survey_db: survey_db.context("run-native-tpp requires --survey-db")?,
                 source_repo,
                 run_root,
                 prefetch_source_urls,

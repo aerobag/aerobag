@@ -51,6 +51,7 @@ pub(super) fn tpp_subgraph_inputs(
     region: Region,
     source_urls: &Path,
     fetch: &NodeRecord,
+    survey_fingerprint: &str,
     version: &str,
 ) -> anyhow::Result<BTreeMap<String, String>> {
     let region_id = region.code().to_ascii_lowercase();
@@ -58,7 +59,8 @@ pub(super) fn tpp_subgraph_inputs(
         source_urls,
         &region_id,
         config.fetch_jobs,
-        Some(tpp_source_content_fingerprint(fetch)?),
+        tpp_source_content_fingerprint(fetch)?,
+        survey_fingerprint,
     )?;
     inputs.insert("version".into(), version.into());
     inputs.insert(
@@ -89,6 +91,7 @@ fn compute_tpp_subgraph_recipe() -> anyhow::Result<String> {
         hash_text(include_str!("../product_build.rs")),
         hash_text(include_str!("../../Cargo.toml")),
         hash_text(include_str!("../../../Cargo.lock")),
+        preprocessor_tpp::diagram_recipe()?.to_string(),
     ];
     for name in [
         "preprocessor-tpp",
@@ -108,10 +111,8 @@ fn compute_tpp_subgraph_recipe() -> anyhow::Result<String> {
         "print(sorted((d.metadata['Name'],d.version) for d in m.distributions()))"
     );
     for args in [
-        vec!["gs", "--version"],
+        // The diagram recipe above already covers gs, mogrify and exiftool.
         vec!["gdalinfo", "--version"],
-        vec!["mogrify", "-version"],
-        vec!["exiftool", "-ver"],
         vec!["zip", "-v"],
         vec!["python3", "-c", python_environment],
     ] {
@@ -154,6 +155,28 @@ fn prepare_tpp_subgraph(
     prepare_node_at(&build_shared_node_dir(config, &name)?, &name, inputs)
 }
 
+fn region_outputs(
+    config: &ProductBuildConfig,
+    package: &NodeRecord,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for key in [
+        "metadata_root",
+        "package_root",
+        "unpack_source_root",
+        "package_outputs",
+        "zip",
+        "manifest",
+    ] {
+        let path = resolve_artifact_path(config, output_path(package, key)?);
+        if key == "metadata_root" {
+            paths.push(path.join(TPP_DIAGRAM_AUDIT));
+        }
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
 pub(super) fn lookup_tpp_subgraph(
     config: &ProductBuildConfig,
     region: Region,
@@ -169,17 +192,11 @@ pub(super) fn lookup_tpp_subgraph(
     // Only the region's externally consumed outputs are needed on a hit. The
     // retained child records protect leaf caches; GC remains responsible for
     // their closure, rather than every publication restatting all 91k leaves.
-    for key in [
-        "metadata_root",
-        "package_root",
-        "unpack_source_root",
-        "package_outputs",
-        "zip",
-        "manifest",
-    ] {
-        if !resolve_artifact_path(config, output_path(&snapshot.package, key)?).exists() {
-            return Ok(None);
-        }
+    if region_outputs(config, &snapshot.package)?
+        .iter()
+        .any(|path| !path.exists())
+    {
+        return Ok(None);
     }
     Ok(Some(CachedTppSubgraph {
         record,
@@ -198,17 +215,8 @@ pub(super) fn save_tpp_subgraph(
     let snapshot_path = prepared.dir.join("snapshot.json");
     // Use the existing per-node ownership protocol. Missing package output must
     // also invalidate the snapshot, so rebuilding it can repair partial loss.
-    let mut expected = vec![snapshot_path.clone()];
-    for key in [
-        "metadata_root",
-        "package_root",
-        "unpack_source_root",
-        "package_outputs",
-        "zip",
-        "manifest",
-    ] {
-        expected.push(resolve_artifact_path(config, output_path(package, key)?));
-    }
+    let mut expected = region_outputs(config, package)?;
+    expected.push(snapshot_path.clone());
     let prefix = format!("tpp-{}-", region.code().to_ascii_lowercase());
     run_cached_node(prepared, inputs, &expected, |_| {
         let mut children = BTreeMap::new();
@@ -295,6 +303,9 @@ mod tests {
                 let path = root.join(key);
                 if key.ends_with("root") {
                     fs::create_dir_all(&path)?;
+                    if key == "metadata_root" {
+                        fs::write(path.join(TPP_DIAGRAM_AUDIT), "[]")?;
+                    }
                 } else {
                     fs::write(&path, "published")?;
                 }
@@ -437,13 +448,18 @@ mod tests {
         fetch
             .outputs
             .insert("source_content_fingerprint".into(), "a".into());
-        let before = tpp_subgraph_inputs(&config, Region::Nw, &urls, &fetch, "2609_01").unwrap();
+        let before =
+            tpp_subgraph_inputs(&config, Region::Nw, &urls, &fetch, "runways", "2609_01").unwrap();
+        assert_ne!(
+            before,
+            tpp_subgraph_inputs(&config, Region::Nw, &urls, &fetch, "updated", "2609_01").unwrap()
+        );
         fetch
             .outputs
             .insert("source_content_fingerprint".into(), "b".into());
         assert_ne!(
             before,
-            tpp_subgraph_inputs(&config, Region::Nw, &urls, &fetch, "2609_01").unwrap()
+            tpp_subgraph_inputs(&config, Region::Nw, &urls, &fetch, "runways", "2609_01").unwrap()
         );
         assert!(before.contains_key("subgraph_recipe"));
         assert!(before.contains_key("contract"));
@@ -463,15 +479,23 @@ mod tests {
 
     #[test]
     fn real_tpp_region_cold_build_then_lazy_hit_and_fine_grained_fallback() {
+        test_region_build("HOT", "HOT SPOTS");
+    }
+
+    #[test]
+    fn unverified_diagram_reports_the_same_warning_on_cold_and_cached_builds() {
+        test_region_build("APD", "AIRPORT DIAGRAM");
+    }
+
+    fn test_region_build(code: &str, title: &str) {
         let root = tempdir().unwrap();
         let config = config(root.path());
         let source = root.path().join("source");
         fs::create_dir(&source).unwrap();
-        fs::write(source.join("avare_aptdiags.php"), "").unwrap();
-        fs::write(source.join("d-TPP_Metafile.xml"), r#"
+        fs::write(source.join("d-TPP_Metafile.xml"), format!(r#"
 <digital_tpp><state_code ID="WA"><city_name ID="SEATTLE"><airport_name apt_ident="SEA">
-<record><chart_code>HOT</chart_code><chart_name>HOT SPOTS</chart_name><pdf_name>TEST.PDF</pdf_name></record>
-</airport_name></city_name></state_code></digital_tpp>"#).unwrap();
+<record><chart_code>{code}</chart_code><chart_name>{title}</chart_name><pdf_name>TEST.PDF</pdf_name></record>
+</airport_name></city_name></state_code></digital_tpp>"#)).unwrap();
         let output = Command::new("gs")
             .args(["-q", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite"])
             .arg(format!("-sOutputFile={}", source.join("TEST.PDF").display()))
@@ -493,12 +517,28 @@ mod tests {
             "source_content_fingerprint".into(),
             hash_tree(&source).unwrap(),
         );
-        let inputs = tpp_subgraph_inputs(&config, Region::Nw, &urls, &fetch, "2609_01").unwrap();
+        let db = root.path().join("survey.db");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(include_str!(
+                "../../../preprocessor-tpp/tests/fixtures/apd/runways.sql"
+            ))
+            .unwrap();
+        let survey = RunwaySurvey::load(&db).unwrap();
+        let inputs = tpp_subgraph_inputs(
+            &config,
+            Region::Nw,
+            &urls,
+            &fetch,
+            survey.fingerprint(),
+            "2609",
+        )
+        .unwrap();
         assert!(lookup_tpp_subgraph(&config, Region::Nw, &inputs)
             .unwrap()
             .is_none());
         let (planner, source, plan, content) =
-            build_tpp_plan_node(&config, Region::Nw, &urls, 1, Some(&fetch)).unwrap();
+            build_tpp_plan_node(&config, Region::Nw, &urls, &fetch, &survey).unwrap();
         assert_eq!(plan.units().len(), 1);
         let cold_tasks = cycle::tpp_tasks_for_plan("tpp-nw-plan", Region::Nw, Some(&plan));
         assert_eq!(
@@ -513,15 +553,33 @@ mod tests {
         assert_eq!(cold_tasks[2].deps, vec![cold_tasks[1].id.clone()]);
         let unit = &plan.units()[0];
         let rendered = build_tpp_render_unit_node(&config, "nw", &content, &source, unit).unwrap();
+        if code == "APD" {
+            let same =
+                build_tpp_render_unit_node(&config, "nw", "other-plate-changed", &source, unit)
+                    .unwrap();
+            assert!(same.cache_hit);
+            assert_eq!(same.fingerprint, rendered.fingerprint);
+            let report = AirportDiagramReport::path_for(
+                &resolve_artifact_path(&config, output_path(&same, "work_dir").unwrap()),
+                "TEST.PDF",
+            );
+            fs::remove_file(report).unwrap();
+            assert!(
+                !build_tpp_render_unit_node(&config, "nw", &content, &source, unit)
+                    .unwrap()
+                    .cache_hit
+            );
+        }
         let assembled = build_tpp_render_assemble_node(
             &config,
             Region::Nw,
             &planner,
+            &plan,
             std::slice::from_ref(&rendered),
         )
         .unwrap();
         let (package_plan, metadata, plates, package_recipe) =
-            build_tpp_package_plan_node(&config, Region::Nw, &urls, "2609_01", &assembled).unwrap();
+            build_tpp_package_plan_node(&config, Region::Nw, &urls, "2609", &assembled).unwrap();
         assert!(!package_recipe.thumbnails.is_empty());
         let thumbnails: Vec<_> = package_recipe
             .thumbnails
@@ -549,7 +607,10 @@ mod tests {
         .unwrap();
         let children = BTreeMap::from([
             ("tpp-nw-plan".into(), vec![planner]),
-            (tpp_render_unit_task_name(Region::Nw, unit), vec![rendered]),
+            (
+                tpp_render_unit_task_name(Region::Nw, unit),
+                vec![rendered.clone()],
+            ),
             (tpp_render_assemble_task_name(Region::Nw), vec![assembled]),
             (tpp_package_plan_task_name(Region::Nw), vec![package_plan]),
             ("tpp-nw-thumbnails".into(), thumbnails),
@@ -571,6 +632,38 @@ mod tests {
         assert_eq!(warm_tasks[0].id, "tpp-nw-package");
         assert_eq!(warm_tasks[0].deps, vec!["tpp-nw-plan"]);
         let (records, warm_source, fingerprint) = cached.result(&config, &urls).unwrap();
+        for variant in [&asset_source, &warm_source] {
+            let values = BTreeMap::from([(
+                "2609:tpp-nw-package".to_string(),
+                ProductTaskValue::FingerprintedTppSource {
+                    source: variant.clone(),
+                    fingerprint: fingerprint.clone(),
+                },
+            )]);
+            let entry = write_product_build_diagnostics(
+                root.path(),
+                NaiveDate::from_ymd_opt(2026, 9, 1).unwrap(),
+                &values,
+            )
+            .unwrap()
+            .unwrap();
+            let diagnostics: BuildDiagnosticsManifest =
+                serde_json::from_slice(&fs::read(root.path().join(&entry.filename)).unwrap())
+                    .unwrap();
+            assert_eq!(diagnostics.error_count, 0);
+            if code == "APD" {
+                assert_eq!(diagnostics.errors.len(), 1);
+                let warning = &diagnostics.errors[0];
+                assert_eq!(warning.product, package_recipe.package_id);
+                assert_eq!(warning.cycle.as_deref(), Some("2609"));
+                assert_eq!(warning.severity, "WARNING");
+                assert_eq!(warning.code, "airport_diagram_unverified");
+                assert!(warning.message.contains("SEA TEST.PDF"));
+                assert!(warning.message.contains("without ownship overlay"));
+            } else {
+                assert!(diagnostics.errors.is_empty());
+            }
+        }
         assert_eq!(fingerprint, package.fingerprint);
         assert_eq!(warm_source.package_root, asset_source.package_root);
         assert_eq!(
@@ -581,7 +674,15 @@ mod tests {
             records.len(),
             children.values().map(Vec::len).sum::<usize>() + 2
         );
-        let changed = tpp_subgraph_inputs(&config, Region::Nw, &urls, &fetch, "2609_02").unwrap();
+        let changed = tpp_subgraph_inputs(
+            &config,
+            Region::Nw,
+            &urls,
+            &fetch,
+            survey.fingerprint(),
+            "2610",
+        )
+        .unwrap();
         assert!(lookup_tpp_subgraph(&config, Region::Nw, &changed)
             .unwrap()
             .is_none());
@@ -591,5 +692,45 @@ mod tests {
                 .cache_hit,
             "a parent version miss must retain the real rendered plate"
         );
+        // A changed survey forces re-planning. Only affected airport diagrams
+        // have different render inputs, even within the same regional cache.
+        for airport in ["KSFO", "KSEA"] {
+            let changed = rusqlite::Connection::open(&db).unwrap().execute(
+                "UPDATE airportrunways SET Width = cast(Width as integer) + 1 WHERE LocationID = ?1",
+                [airport],
+            ).unwrap();
+            assert!(changed > 0);
+            let revised = RunwaySurvey::load(&db).unwrap();
+            let revised_inputs = tpp_subgraph_inputs(
+                &config,
+                Region::Nw,
+                &urls,
+                &fetch,
+                revised.fingerprint(),
+                "2609",
+            )
+            .unwrap();
+            assert!(lookup_tpp_subgraph(&config, Region::Nw, &revised_inputs)
+                .unwrap()
+                .is_none());
+            let (planned, source, plan, content) =
+                build_tpp_plan_node(&config, Region::Nw, &urls, &fetch, &revised).unwrap();
+            assert!(!planned.cache_hit);
+            let updated =
+                build_tpp_render_unit_node(&config, "nw", &content, &source, &plan.units()[0])
+                    .unwrap();
+            let should_reuse = code != "APD" || airport != "KSEA";
+            assert_eq!(
+                updated.cache_hit, should_reuse,
+                "{code} after {airport} changed"
+            );
+            assert_eq!(updated.fingerprint == rendered.fingerprint, should_reuse);
+        }
+        if code == "APD" {
+            fs::remove_file(warm_source.asset_root.join(TPP_DIAGRAM_AUDIT)).unwrap();
+            assert!(lookup_tpp_subgraph(&config, Region::Nw, &inputs)
+                .unwrap()
+                .is_none());
+        }
     }
 }

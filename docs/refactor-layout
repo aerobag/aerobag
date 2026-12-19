@@ -71,7 +71,7 @@ x   - This works, but it’s string-convention glue, not a typed FAA model.
   2. Outer World Apps geotag compatibility
 
   - aerobag/product/preprocessor/preprocessor-tpp/src/lib.rs
-  - still fetches airport diagram tag metadata
+  - derives each airport diagram transform from the exact PDF; see preprocessor-tpp/README.md
   - still writes EXIF UserComment for georeference compatibility
   - We added typed JSON georef, but the legacy EXIF/Outer World Apps path is still present.
 

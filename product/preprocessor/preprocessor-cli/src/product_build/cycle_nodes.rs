@@ -1166,28 +1166,59 @@ pub(super) fn tpp_thumbnail_records_for_plan(
         .collect()
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct BaseData {
+    pub intermediate_sqlite_db: PathBuf,
+    pub source_input_dir: PathBuf,
+    pub zip: PathBuf,
+    pub fingerprint: String,
+    pub survey: Arc<RunwaySurvey>,
+}
+
+// Both graph entry points share this boundary: the FAA survey is available
+// before TPP processing. Only the later procedure match depends on the plates.
+pub(super) fn build_base_data(
+    config: &ProductBuildConfig,
+    source_urls: &Path,
+) -> anyhow::Result<(Vec<NodeRecord>, BaseData)> {
+    let records = build_data_nodes(config, source_urls, "data-base")?;
+    let find = |name| {
+        records
+            .iter()
+            .find(|record| record.name == name)
+            .with_context(|| format!("data-base task missing {name} node record"))
+    };
+    let data = find("data-base")?;
+    let staging = find("data-input-staging")?;
+    let intermediate_sqlite_db = resolve_artifact_path(config, sqlite_output_path(data)?);
+    let base = BaseData {
+        survey: Arc::new(RunwaySurvey::load(&intermediate_sqlite_db)?),
+        intermediate_sqlite_db,
+        source_input_dir: resolve_artifact_path(config, output_path(staging, "staged_input_dir")?),
+        zip: resolve_artifact_path(config, output_path(data, "zip")?),
+        fingerprint: data.fingerprint.clone(),
+    };
+    Ok((records, base))
+}
+
 pub(super) fn build_tpp_plan_node(
     config: &ProductBuildConfig,
     region: Region,
     source_urls: &Path,
-    fetch_jobs: usize,
-    source_fetch_record: Option<&NodeRecord>,
+    source_fetch_record: &NodeRecord,
+    survey: &RunwaySurvey,
 ) -> anyhow::Result<(NodeRecord, PathBuf, TppRegionRenderPlan, String)> {
     let region_id = region.code().to_ascii_lowercase();
     let node_name = format!("tpp-{region_id}-plan");
-    let source_fetch_root = source_fetch_record
-        .map(|record| {
-            output_path(record, "source_root").map(|path| resolve_artifact_path(config, path))
-        })
-        .transpose()?;
-    let source_content_fingerprint = source_fetch_record
-        .map(tpp_source_content_fingerprint)
-        .transpose()?;
+    let source_fetch_root =
+        resolve_artifact_path(config, output_path(source_fetch_record, "source_root")?);
+    let source_content_fingerprint = tpp_source_content_fingerprint(source_fetch_record)?;
     let inputs = tpp_plan_inputs(
         source_urls,
         &region_id,
-        fetch_jobs,
+        config.fetch_jobs,
         source_content_fingerprint,
+        survey.fingerprint(),
     )?;
     let prepared = prepare_node_at(
         &build_shared_node_dir(config, &node_name)?,
@@ -1206,10 +1237,6 @@ pub(super) fn build_tpp_plan_node(
     let _build_lock = match claim_or_wait_for_node(&prepared, &expected)? {
         NodeCacheState::CacheHit(record) => {
             let plan = load_tpp_region_render_plan(&plan_path)?;
-            let source_fetch_root =
-                source_fetch_root.context("tpp plan requires fetched source root")?;
-            let source_content_fingerprint = source_content_fingerprint
-                .context("tpp plan requires source content fingerprint")?;
             return Ok((
                 record,
                 source_fetch_root,
@@ -1220,9 +1247,6 @@ pub(super) fn build_tpp_plan_node(
         NodeCacheState::Build(lock) => lock,
     };
 
-    let source_fetch_root = source_fetch_root.context("tpp render requires fetched source root")?;
-    let source_content_fingerprint =
-        source_content_fingerprint.context("tpp render requires source content fingerprint")?;
     let started_at_utc = utc_now_string();
     let started = Instant::now();
     fs::create_dir_all(&work_dir)
@@ -1231,7 +1255,7 @@ pub(super) fn build_tpp_plan_node(
         &source_fetch_root.join("d-TPP_Metafile.xml"),
         &work_dir.join("d-TPP_Metafile.xml"),
     )?;
-    let plan = plan_tpp_region_render(&work_dir, &source_fetch_root, region)?;
+    let plan = plan_tpp_region_render(&work_dir, &source_fetch_root, region, survey)?;
     if let Some(parent) = plan_path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
@@ -1294,41 +1318,42 @@ pub(super) fn build_tpp_render_unit_node(
     let work_dir = prepared.dir.join("work");
     let plates_root = work_dir.join("plates");
     let marker = prepared.dir.join(".render-complete");
-    run_cached_node(
-        prepared,
-        inputs,
-        &[plates_root.clone(), marker.clone()],
-        |_prepared| {
-            if work_dir.exists() {
-                fs::remove_dir_all(&work_dir)
-                    .with_context(|| format!("failed to remove {}", work_dir.display()))?;
-            }
-            let rendered_plates_root = render_tpp_unit(source_root, &work_dir, unit)?;
-            fs::write(&marker, b"ok")
-                .with_context(|| format!("failed to write {}", marker.display()))?;
-            Ok(BTreeMap::from([
-                ("unit_id".to_string(), unit.id().to_string()),
-                (
-                    "work_dir".to_string(),
-                    relative_artifact_path(&work_dir, &config.build_root),
-                ),
-                (
-                    "plates_root".to_string(),
-                    relative_artifact_path(&rendered_plates_root, &config.build_root),
-                ),
-                (
-                    "marker".to_string(),
-                    relative_artifact_path(&marker, &config.build_root),
-                ),
-            ]))
-        },
-    )
+    let mut expected = vec![plates_root, marker.clone()];
+    expected.extend(
+        unit.diagram_inputs()
+            .map(|(pdf, _)| AirportDiagramReport::path_for(&work_dir, pdf)),
+    );
+    run_cached_node(prepared, inputs, &expected, |_prepared| {
+        if work_dir.exists() {
+            fs::remove_dir_all(&work_dir)
+                .with_context(|| format!("failed to remove {}", work_dir.display()))?;
+        }
+        let rendered_plates_root = render_tpp_unit(source_root, &work_dir, unit)?;
+        fs::write(&marker, b"ok")
+            .with_context(|| format!("failed to write {}", marker.display()))?;
+        Ok(BTreeMap::from([
+            ("unit_id".to_string(), unit.id().to_string()),
+            (
+                "work_dir".to_string(),
+                relative_artifact_path(&work_dir, &config.build_root),
+            ),
+            (
+                "plates_root".to_string(),
+                relative_artifact_path(&rendered_plates_root, &config.build_root),
+            ),
+            (
+                "marker".to_string(),
+                relative_artifact_path(&marker, &config.build_root),
+            ),
+        ]))
+    })
 }
 
 pub(super) fn build_tpp_render_assemble_node(
     config: &ProductBuildConfig,
     region: Region,
     plan_record: &NodeRecord,
+    plan: &TppRegionRenderPlan,
     unit_records: &[NodeRecord],
 ) -> anyhow::Result<NodeRecord> {
     let region_id = region.code().to_ascii_lowercase();
@@ -1349,6 +1374,7 @@ pub(super) fn build_tpp_render_assemble_node(
     let expected = vec![
         child_records_path.clone(),
         plate_sources_path.clone(),
+        work_dir.join(TPP_DIAGRAM_AUDIT),
         work_dir.join("d-TPP_Metafile.xml"),
         marker.clone(),
     ];
@@ -1373,6 +1399,27 @@ pub(super) fn build_tpp_render_assemble_node(
         &work_dir.join("d-TPP_Metafile.xml"),
     )?;
     let plate_sources = tpp_plate_sources_from_unit_records(config, unit_records)?;
+    // Preserve the PDF-scoped evidence even on a future whole-region cache hit.
+    // No per-leaf reads are needed when publishing diagnostics from that hit.
+    anyhow::ensure!(
+        plan.units().len() == unit_records.len(),
+        "incomplete TPP render"
+    );
+    let mut reports = Vec::new();
+    for (unit, record) in plan.units().iter().zip(unit_records) {
+        for (pdf, hash) in unit.diagram_inputs() {
+            let root = resolve_artifact_path(config, output_path(record, "work_dir")?);
+            reports.push(AirportDiagramReport::read(
+                &AirportDiagramReport::path_for(&root, pdf),
+                pdf,
+                hash,
+            )?);
+        }
+    }
+    fs::write(
+        work_dir.join(TPP_DIAGRAM_AUDIT),
+        serde_json::to_vec_pretty(&reports)?,
+    )?;
     fs::write(
         &child_records_path,
         serde_json::to_vec_pretty(unit_records)
@@ -1503,7 +1550,7 @@ fn tpp_fetch_inputs(
         let region_id = region.code().to_ascii_lowercase();
         let source_urls_path = source_urls_dir.join(format!("tpp-{region_id}/source_urls.jsonl"));
         source_url_hashes.insert(region_id, hash_file(&source_urls_path)?);
-        requests.extend(tpp_prefetch_requests(&source_urls_path)?);
+        requests.extend(read_source_prefetch_requests_jsonl(&source_urls_path)?);
     }
     let requests = dedup_prefetch_requests(requests);
     let request_fingerprint = hash_text(
@@ -2015,9 +2062,15 @@ pub(super) fn tpp_plan_inputs(
     source_urls: &Path,
     region_id: &str,
     fetch_jobs: usize,
-    source_content_fingerprint: Option<&str>,
+    source_content_fingerprint: &str,
+    survey_fingerprint: &str,
 ) -> anyhow::Result<BTreeMap<String, String>> {
-    let mut inputs = BTreeMap::from([
+    let inputs = BTreeMap::from([
+        (
+            "source_content_fingerprint".to_string(),
+            source_content_fingerprint.to_string(),
+        ),
+        ("runway_survey".to_string(), survey_fingerprint.to_string()),
         ("region".to_string(), region_id.to_string()),
         ("source_urls".to_string(), hash_file(source_urls)?),
         ("fetch_jobs".to_string(), fetch_jobs.to_string()),
@@ -2042,12 +2095,6 @@ pub(super) fn tpp_plan_inputs(
             )?,
         ),
     ]);
-    if let Some(fingerprint) = source_content_fingerprint {
-        inputs.insert(
-            "source_content_fingerprint".to_string(),
-            fingerprint.to_string(),
-        );
-    }
     Ok(inputs)
 }
 
@@ -2056,13 +2103,23 @@ fn tpp_render_unit_inputs(
     source_content_fingerprint: &str,
     unit: &TppRenderUnitPlan,
 ) -> anyhow::Result<BTreeMap<String, String>> {
-    Ok(BTreeMap::from([
-        ("region".to_string(), region_id.to_string()),
-        ("unit_id".to_string(), unit.id().to_string()),
+    // An airport diagram reads only its planned PDF(s), already hashed in
+    // unit_plan_hash. No unrelated plate or airport-wide lookup is an input.
+    let source = if unit.diagram_inputs().next().is_some() {
+        (
+            "diagram_recipe".to_string(),
+            preprocessor_tpp::diagram_recipe()?.to_string(),
+        )
+    } else {
         (
             "source_content_fingerprint".to_string(),
             source_content_fingerprint.to_string(),
-        ),
+        )
+    };
+    Ok(BTreeMap::from([
+        ("region".to_string(), region_id.to_string()),
+        ("unit_id".to_string(), unit.id().to_string()),
+        source,
         (
             "unit_plan_hash".to_string(),
             hash_text(&serde_json::to_string(unit).context("tpp render unit plan json")?),
@@ -2917,7 +2974,11 @@ mod tests {
         let source_urls = temp.path().join("source_urls.jsonl");
         fs::write(&source_urls, b"").unwrap();
 
-        let inputs = tpp_plan_inputs(&source_urls, "nw", 4, Some("source-content")).unwrap();
+        let inputs = tpp_plan_inputs(&source_urls, "nw", 4, "source-content", "survey").unwrap();
+        assert_ne!(
+            inputs,
+            tpp_plan_inputs(&source_urls, "nw", 4, "source-content", "new-survey").unwrap()
+        );
 
         assert_eq!(
             inputs.get("source_content_fingerprint").map(String::as_str),

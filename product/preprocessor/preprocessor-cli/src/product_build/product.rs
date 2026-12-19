@@ -493,6 +493,7 @@ pub fn build_product(config: &ProductBuildConfig) -> anyhow::Result<ProductBuild
                     deps: vec![
                         cycle_task_id(cycle, "source-urls"),
                         cycle_task_id(cycle, "tpp-fetch"),
+                        cycle_task_id(cycle, "data-base"),
                     ],
                     weight: LIGHT_TASK_WEIGHT,
                     kind: ProductScheduledTaskKind::TppPlan {
@@ -957,6 +958,11 @@ pub fn build_product(config: &ProductBuildConfig) -> anyhow::Result<ProductBuild
                         })
                     }
                     ProductScheduledTaskKind::TppPlan { cycle, region } => {
+                        let Some(ProductTaskValue::BaseData(base)) =
+                            task_values_snapshot.get(&cycle_task_id(&cycle, "data-base"))
+                        else {
+                            bail!("missing airport diagram runway survey for cycle {cycle}");
+                        };
                         let (source_urls, version) =
                             match task_values_snapshot.get(&cycle_task_id(&cycle, "source-urls")) {
                                 Some(ProductTaskValue::SourceUrls {
@@ -982,6 +988,7 @@ pub fn build_product(config: &ProductBuildConfig) -> anyhow::Result<ProductBuild
                             region,
                             &source_urls_path,
                             &source_fetch,
+                            base.survey.fingerprint(),
                             &version,
                         )?;
                         if let Some(cached) =
@@ -999,8 +1006,8 @@ pub fn build_product(config: &ProductBuildConfig) -> anyhow::Result<ProductBuild
                                 &cycle_config,
                                 region,
                                 &source_urls_path,
-                                cycle_config.fetch_jobs,
-                                Some(&source_fetch),
+                                &source_fetch,
+                                &base.survey,
                             )?;
                         let unit_count = plan.units().len();
                         let cache_hit = record.cache_hit;
@@ -1105,6 +1112,7 @@ pub fn build_product(config: &ProductBuildConfig) -> anyhow::Result<ProductBuild
                             &cycle_config,
                             region,
                             &plan_record,
+                            &plan,
                             &unit_records,
                         )?;
                         let cache_hit = record.cache_hit;
@@ -1248,25 +1256,7 @@ pub fn build_product(config: &ProductBuildConfig) -> anyhow::Result<ProductBuild
                             };
                         let mut cycle_config = config.clone();
                         cycle_config.target_cycle = Some(cycle);
-                        let records = build_data_nodes(&cycle_config, &source_urls, "data-base")?;
-                        let data_record = records
-                            .iter()
-                            .find(|record| record.name == "data-base")
-                            .cloned()
-                            .context("data-base task missing data node record")?;
-                        let staging_record = records
-                            .iter()
-                            .find(|record| record.name == "data-input-staging")
-                            .cloned()
-                            .context("data-base task missing data input staging node record")?;
-                        let zip =
-                            resolve_artifact_path(&cycle_config, output_path(&data_record, "zip")?);
-                        let intermediate_sqlite_db =
-                            resolve_artifact_path(&cycle_config, sqlite_output_path(&data_record)?);
-                        let source_input_dir = resolve_artifact_path(
-                            &cycle_config,
-                            output_path(&staging_record, "staged_input_dir")?,
-                        );
+                        let (records, base) = build_base_data(&cycle_config, &source_urls)?;
                         Ok(ProductTaskCompletion {
                             node_records: records
                                 .into_iter()
@@ -1274,12 +1264,7 @@ pub fn build_product(config: &ProductBuildConfig) -> anyhow::Result<ProductBuild
                                     normalize_node_record_paths(record, &cycle_config.build_root)
                                 })
                                 .collect(),
-                            value: ProductTaskValue::FingerprintedData {
-                                intermediate_sqlite_db,
-                                source_input_dir,
-                                zip,
-                                fingerprint: data_record.fingerprint,
-                            },
+                            value: ProductTaskValue::BaseData(base),
                             completion_detail: "cache_or_rebuild".to_string(),
                         })
                     }
@@ -1469,21 +1454,11 @@ pub fn build_product(config: &ProductBuildConfig) -> anyhow::Result<ProductBuild
                                 }
                                 _ => bail!("missing source urls for cycle {cycle}"),
                             };
-                        let raw_data =
-                            match task_values_snapshot.get(&cycle_task_id(&cycle, "data-base")) {
-                                Some(ProductTaskValue::FingerprintedData {
-                                    intermediate_sqlite_db,
-                                    source_input_dir,
-                                    zip,
-                                    fingerprint,
-                                }) => (
-                                    intermediate_sqlite_db.clone(),
-                                    source_input_dir.clone(),
-                                    zip.clone(),
-                                    fingerprint.clone(),
-                                ),
-                                _ => bail!("missing data-base output for cycle {cycle}"),
-                            };
+                        let Some(ProductTaskValue::BaseData(raw_data)) =
+                            task_values_snapshot.get(&cycle_task_id(&cycle, "data-base"))
+                        else {
+                            bail!("missing data-base output for cycle {cycle}");
+                        };
                         let tpp_sources = Region::ALL
                             .iter()
                             .map(|region| {
@@ -1504,10 +1479,10 @@ pub fn build_product(config: &ProductBuildConfig) -> anyhow::Result<ProductBuild
                         cycle_config.target_cycle = Some(cycle);
                         let record = build_data_match_node(
                             &cycle_config,
-                            &raw_data.0,
-                            &raw_data.2,
+                            &raw_data.intermediate_sqlite_db,
+                            &raw_data.zip,
                             &source_urls,
-                            &raw_data.3,
+                            &raw_data.fingerprint,
                             &tpp_sources,
                         )?;
                         let cache_hit = record.cache_hit;
@@ -1523,7 +1498,7 @@ pub fn build_product(config: &ProductBuildConfig) -> anyhow::Result<ProductBuild
                             )],
                             value: ProductTaskValue::FingerprintedData {
                                 intermediate_sqlite_db,
-                                source_input_dir: raw_data.1,
+                                source_input_dir: raw_data.source_input_dir,
                                 zip,
                                 fingerprint,
                             },

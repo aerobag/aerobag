@@ -50,6 +50,127 @@
       "title": "DebugFlagId",
       "type": "string"
     },
+    "DeviceGnssFix": {
+      "additionalProperties": false,
+      "description": "A single position from the device GNSS provider. Elapsed times use the same\nboot clock. The provider's UTC timestamp is evidence, not a freshness clock.",
+      "properties": {
+        "bearing_accuracy_deg": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "bearing_deg": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "callback_elapsed_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "ellipsoid_accuracy_m": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "ellipsoid_altitude_m": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "fix_elapsed_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "fix_utc_epoch_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "horizontal_accuracy_m": {
+          "format": "double",
+          "type": "number"
+        },
+        "latitude": {
+          "format": "double",
+          "type": "number"
+        },
+        "longitude": {
+          "format": "double",
+          "type": "number"
+        },
+        "mock": {
+          "type": "boolean"
+        },
+        "msl_accuracy_m": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "msl_altitude_m": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "msl_from_geoid": {
+          "type": "boolean"
+        },
+        "satellite_status_elapsed_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "satellites_used": {
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "source_id": {
+          "type": "string"
+        },
+        "speed_accuracy_mps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "speed_mps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "source_id",
+        "fix_utc_epoch_ms",
+        "fix_elapsed_ms",
+        "callback_elapsed_ms",
+        "latitude",
+        "longitude",
+        "horizontal_accuracy_m",
+        "msl_from_geoid",
+        "mock"
+      ],
+      "type": "object"
+    },
     "FlightDataActionLayout": {
       "enum": [
         "rows",
@@ -636,6 +757,87 @@
         "offline_regions"
       ],
       "type": "string"
+    },
+    "NativePositionInput": {
+      "description": "The native host cannot label an arbitrary situation sample as device GPS.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "delivered_elapsed_ms": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "delivered_epoch_ms": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "fix": {
+              "$ref": "#/$defs/DeviceGnssFix"
+            },
+            "kind": {
+              "const": "gnss",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "fix",
+            "delivered_epoch_ms",
+            "delivered_elapsed_ms"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "altitude_msl_ft": {
+              "format": "double",
+              "type": "number"
+            },
+            "epoch_ms": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "ground_speed_kt": {
+              "format": "double",
+              "type": "number"
+            },
+            "kind": {
+              "const": "simulation",
+              "type": "string"
+            },
+            "latitude": {
+              "format": "double",
+              "type": "number"
+            },
+            "longitude": {
+              "format": "double",
+              "type": "number"
+            },
+            "source_id": {
+              "type": "string"
+            },
+            "track_deg_true": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "kind",
+            "source_id",
+            "epoch_ms",
+            "latitude",
+            "longitude",
+            "track_deg_true",
+            "ground_speed_kt",
+            "altitude_msl_ft"
+          ],
+          "type": "object"
+        }
+      ],
+      "title": "NativePositionInput",
+      "x-discriminator": "kind"
     },
     "NavSymbolFeature": {
       "additionalProperties": false,
@@ -3699,6 +3901,8 @@
     "FlightDataEditor",
     "FlightDataActionLayout",
     "FlightDataCommand",
+    "DeviceGnssFix",
+    "NativePositionInput",
     "FlightDataEditorAction",
     "FlightDataInputCorrection",
     "FlightPlanWeatherBadgeUiView",

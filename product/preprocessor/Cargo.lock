@@ -1433,6 +1433,7 @@ dependencies = [
  "preprocessor-resources",
  "preprocessor-tools",
  "roxmltree",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

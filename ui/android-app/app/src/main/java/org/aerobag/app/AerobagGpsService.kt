@@ -12,60 +12,21 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.location.Location
 import android.os.Build
 import android.os.IBinder
-import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
-import com.google.android.gms.location.FusedLocationProviderClient
-import com.google.android.gms.location.Granularity
-import com.google.android.gms.location.LocationCallback
-import com.google.android.gms.location.LocationRequest
-import com.google.android.gms.location.LocationResult
-import com.google.android.gms.location.LocationServices
-import com.google.android.gms.location.Priority
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import org.aerobag.app.domain.OwnshipSourcePowerState
 import org.aerobag.app.domain.SituationControlInput
 
 class AerobagGpsService : Service() {
-    private lateinit var fusedLocationClient: FusedLocationProviderClient
+    private var subscription: AndroidGnssSubscription? = null
     private var finalStatusPublished = false
-    private val sampleScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private data class ReceivedLocation(val location: Location, val receivedEpochMs: Long)
-    private val pendingLocations = Channel<ReceivedLocation>(Channel.CONFLATED)
-
-    private val locationCallback = object : LocationCallback() {
-        override fun onLocationResult(result: LocationResult) {
-            result.lastLocation?.let {
-                pendingLocations.trySend(ReceivedLocation(Location(it), System.currentTimeMillis()))
-            }
-        }
-    }
 
     override fun onCreate() {
         super.onCreate()
-        fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
-        // Cold geoid asset reads must not block UI or accumulate a queue of old fixes.
-        sampleScope.launch {
-            for ((location, receivedEpochMs) in pendingLocations) {
-                val sample = withContext(Dispatchers.IO) {
-                    location.toSituationSample(applicationContext, receivedEpochMs)
-                }
-                val label = if (location.hasAccuracy()) "GPS fix ${location.accuracy.toInt()} m" else "GPS fix"
-                AndroidGpsSource.publishStatus(AndroidGpsSource.connectedStatus(label))
-                AndroidGpsSource.publishSample(sample)
-            }
-        }
         ensureNotificationChannel()
     }
 
@@ -94,20 +55,31 @@ class AerobagGpsService : Service() {
             return START_NOT_STICKY
         }
 
-        AndroidGpsSource.publishStatus(AndroidGpsSource.searchingStatus())
         ServiceCompat.startForeground(
             this,
             NotificationId,
             buildActiveNotification(),
             android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION,
         )
-        requestHighAccuracyUpdates()
+        if (subscription == null) {
+            finalStatusPublished = false
+            val gnss = AndroidGnssSubscription(applicationContext)
+            subscription = gnss
+            try {
+                gnss.start()
+            } catch (error: SecurityException) {
+                Log.e(LogTag, "Location permission revoked", error)
+                stopAfterTerminalFailure(AndroidGpsSource.unavailableStatus("Precise location required"))
+            } catch (error: IllegalArgumentException) {
+                Log.e(LogTag, "No satellite location provider", error)
+                stopAfterTerminalFailure(AndroidGpsSource.unavailableStatus("No GPS provider"))
+            }
+        }
         return START_STICKY
     }
 
     override fun onDestroy() {
-        stopSampleProcessing()
-        fusedLocationClient.removeLocationUpdates(locationCallback)
+        subscription?.close()
         if (!finalStatusPublished) {
             AndroidGpsSource.publishStatus(AndroidGpsSource.pausedStatus())
         }
@@ -116,29 +88,7 @@ class AerobagGpsService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun requestHighAccuracyUpdates() {
-        fusedLocationClient.removeLocationUpdates(locationCallback)
-        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, UpdateIntervalMs)
-            .setMinUpdateIntervalMillis(FastestUpdateIntervalMs)
-            .setMinUpdateDistanceMeters(0f)
-            .setMaxUpdateDelayMillis(0L)
-            .setGranularity(Granularity.GRANULARITY_FINE)
-            .build()
-
-        try {
-            fusedLocationClient.requestLocationUpdates(request, locationCallback, Looper.getMainLooper())
-                .addOnFailureListener { error ->
-                    Log.e(LogTag, "Failed to request GPS updates", error)
-                    stopAfterTerminalFailure(AndroidGpsSource.failedStatus("GPS request failed"))
-                }
-        } catch (error: SecurityException) {
-            Log.e(LogTag, "Location permission was revoked before GPS updates started", error)
-            stopAfterTerminalFailure(AndroidGpsSource.unavailableStatus("Location permission required"))
-        }
-    }
-
     private fun stopAfterTerminalFailure(status: org.aerobag.app.domain.OwnshipSourceStatusUpdate) {
-        fusedLocationClient.removeLocationUpdates(locationCallback)
         publishFinalStatus(status)
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -146,7 +96,6 @@ class AerobagGpsService : Service() {
 
     private fun pauseGps(postPausedNotification: Boolean) {
         AndroidGpsPower.markGpsPaused(this)
-        fusedLocationClient.removeLocationUpdates(locationCallback)
         publishFinalStatus(AndroidGpsSource.pausedStatus())
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         if (postPausedNotification) {
@@ -156,15 +105,10 @@ class AerobagGpsService : Service() {
     }
 
     private fun publishFinalStatus(status: org.aerobag.app.domain.OwnshipSourceStatusUpdate) {
-        stopSampleProcessing()
+        subscription?.close()
+        subscription = null
         finalStatusPublished = true
         AndroidGpsSource.publishStatus(status)
-    }
-
-    private fun stopSampleProcessing() {
-        pendingLocations.close()
-        // Cancellation also prevents an in-flight geoid read publishing after pause.
-        sampleScope.cancel()
     }
 
     private fun hasPreciseLocationPermission(): Boolean =
@@ -178,7 +122,7 @@ class AerobagGpsService : Service() {
             "GPS",
             NotificationManager.IMPORTANCE_LOW,
         )
-        channel.description = "High accuracy location while Aerobag is running"
+        channel.description = "Satellite location while Aerobag is running"
         manager.createNotificationChannel(channel)
     }
 
@@ -186,7 +130,7 @@ class AerobagGpsService : Service() {
         NotificationCompat.Builder(this, NotificationChannelId)
             .setSmallIcon(R.drawable.notification_aircraft)
             .setContentTitle("Aerobag GPS")
-            .setContentText("High-precision GPS active")
+            .setContentText("Listening for satellite fixes")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setDeleteIntent(
@@ -267,12 +211,9 @@ class AerobagGpsService : Service() {
         private const val NotificationId = 1001
         private const val PausedNotificationId = 1002
         private const val ActionApplyPausedState = "org.aerobag.app.action.APPLY_PAUSED_GPS_STATE"
-        private const val UpdateIntervalMs = 1_000L
-        private const val FastestUpdateIntervalMs = 500L
 
         fun startHighPrecisionGps(context: Context) {
             AndroidGpsPower.markGpsActive(context)
-            AndroidGpsSource.publishStatus(AndroidGpsSource.searchingStatus())
             context.getSystemService(NotificationManager::class.java).cancel(PausedNotificationId)
             ContextCompat.startForegroundService(
                 context,

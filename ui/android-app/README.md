@@ -9,6 +9,26 @@ Current goals:
 - same inventory modes
 - same content-satisfaction result
 
+## Device GPS
+
+The foreground service listens to `LocationManager.GPS_PROVIDER` only. A
+high-accuracy request to a fused provider is not equivalent: the provider
+can keep supplying estimates without satellite reception. The GNSS provider
+still reports device solutions, not independently verified measurements.
+
+The generated native input carries the original fix UTC, elapsed-realtime
+stamps at measurement, callback and delivery, accuracy fields, both heights
+(when available), MSL conversion provenance, and the latest asynchronous
+satellite count with its own timestamp. Core ages a fix from the measurement,
+not delivery, and owns expiry, loss of guidance and reacquisition. Reacquiring
+after a gap does not imply flying a line between the two fixes. A bearing is
+track, not heading. Ellipsoid height is not MSL. Cabin pressure is an
+independent observation and is never used to fill in missing GPS altitude.
+
+With GPS capture enabled, `aerobag-gps-capture.jsonl` includes the native input
+alongside each accepted navigation sample. Pressure readings and rejected fixes
+are diagnostic records, not positions for replay.
+
 ## Build Notes
 
 This project is intended to use a modern Gradle wrapper and Android SDK.

@@ -5,6 +5,8 @@
 package org.aerobag.app.domain
 
 import android.os.SystemClock
+import org.aerobag.app.generated.DeviceGnssFix
+import org.aerobag.app.generated.NativePositionInput
 import android.util.Log
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.encodeToString
@@ -1525,11 +1527,21 @@ class NativeUiSession internal constructor(
         }
     }
 
-    fun pushSituationSample(sample: SituationSample): UiSessionSnapshot {
-        return runPagedSnapshot("pushSituationSample") {
-            bridge.pushSituationSampleInSessionPagedJson(handle, sample.toCoreJson(json))
-        }
+    fun pushGnssFix(fix: DeviceGnssFix) = pushPosition {
+        // Stamp delivery after waiting for the native session, not at callback time.
+        NativePositionInput.Gnss(
+            fix = fix,
+            deliveredEpochMs = System.currentTimeMillis(),
+            deliveredElapsedMs = SystemClock.elapsedRealtime(),
+        )
     }
+
+    fun pushSituationSample(sample: NativePositionInput.Simulation) = pushPosition { sample }
+
+    private fun pushPosition(input: () -> NativePositionInput): UiSessionSnapshot =
+        runPagedSnapshot("pushSituationSample") {
+            bridge.pushSituationSampleInSessionPagedJson(handle, json.encodeToString(input()))
+        }
 
     fun selectOwnshipSource(selection: OwnshipSelection): UiSessionSnapshot {
         return runPagedSnapshot("selectOwnshipSource") {
@@ -2656,27 +2668,6 @@ private fun OwnshipSourceStatusUpdate.toCoreJson(json: Json): String =
         put("connection_state", kotlinx.serialization.json.JsonPrimitive(connectionState.toWireName()))
         put("enabled", kotlinx.serialization.json.JsonPrimitive(enabled))
         put("status_label", kotlinx.serialization.json.JsonPrimitive(statusLabel))
-    }.toString()
-
-private fun SituationSample.toCoreJson(json: Json): String =
-    kotlinx.serialization.json.buildJsonObject {
-        put("source_id", kotlinx.serialization.json.JsonPrimitive(sourceId))
-        put("source_kind", kotlinx.serialization.json.JsonPrimitive(sourceKind.toWireName()))
-        put("event_time_epoch_ms", kotlinx.serialization.json.JsonPrimitive(eventTimeEpochMs))
-        put("received_time_epoch_ms", kotlinx.serialization.json.JsonPrimitive(receivedTimeEpochMs))
-        put(
-            "position",
-            position?.let { json.encodeToJsonElement(WireLatLon.serializer(), it.toWire()) }
-                ?: kotlinx.serialization.json.JsonNull,
-        )
-        put("horizontal_accuracy_m", horizontalAccuracyM?.let { kotlinx.serialization.json.JsonPrimitive(it) } ?: kotlinx.serialization.json.JsonNull)
-        put("vertical_accuracy_m", verticalAccuracyM?.let { kotlinx.serialization.json.JsonPrimitive(it) } ?: kotlinx.serialization.json.JsonNull)
-        put("track_deg_true", trackDegTrue?.let { kotlinx.serialization.json.JsonPrimitive(it) } ?: kotlinx.serialization.json.JsonNull)
-        put("heading_deg_true", headingDegTrue?.let { kotlinx.serialization.json.JsonPrimitive(it) } ?: kotlinx.serialization.json.JsonNull)
-        put("ground_speed_kt", groundSpeedKt?.let { kotlinx.serialization.json.JsonPrimitive(it) } ?: kotlinx.serialization.json.JsonNull)
-        put("altitude_msl_ft", altitudeMslFt?.let { kotlinx.serialization.json.JsonPrimitive(it) } ?: kotlinx.serialization.json.JsonNull)
-        put("pressure_altitude_ft", pressureAltitudeFt?.let { kotlinx.serialization.json.JsonPrimitive(it) } ?: kotlinx.serialization.json.JsonNull)
-        put("vertical_speed_fpm", verticalSpeedFpm?.let { kotlinx.serialization.json.JsonPrimitive(it) } ?: kotlinx.serialization.json.JsonNull)
     }.toString()
 
 private fun OwnshipSelection.toCoreJson(json: Json): String =

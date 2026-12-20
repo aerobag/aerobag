@@ -4,27 +4,25 @@
 
 package org.aerobag.app
 
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.aerobag.app.domain.OwnshipSourceKind
 import org.aerobag.app.domain.OwnshipSourceRegistration
 import org.aerobag.app.domain.OwnshipSourcePowerState
 import org.aerobag.app.domain.OwnshipSourceStatusUpdate
 import org.aerobag.app.domain.SourceConnectionState
-import org.aerobag.app.domain.SituationSample
+import org.aerobag.app.generated.DeviceGnssFix
 
 object AndroidGpsSource {
     const val SourceId = "android-gps"
 
-    private val mutableStatus = MutableStateFlow(searchingStatus("Waiting for permission"))
-    private val mutableSamples = MutableSharedFlow<SituationSample>(
-        extraBufferCapacity = 32,
-    )
+    sealed interface Update {
+        data class Status(val status: OwnshipSourceStatusUpdate) : Update
+        data class Fix(val fix: DeviceGnssFix) : Update
+    }
 
-    val status: StateFlow<OwnshipSourceStatusUpdate> = mutableStatus
-    val samples: SharedFlow<SituationSample> = mutableSamples
+    private val current = MutableStateFlow<Update>(Update.Status(searchingStatus("Waiting for permission")))
+    val updates: StateFlow<Update> = current
     fun registration(paused: Boolean = false) =
         OwnshipSourceRegistration(
             sourceId = SourceId,
@@ -40,25 +38,17 @@ object AndroidGpsSource {
         )
 
     fun publishStatus(update: OwnshipSourceStatusUpdate) {
-        mutableStatus.value = update
+        current.value = Update.Status(update)
     }
 
-    fun publishSample(sample: SituationSample) {
-        mutableSamples.tryEmit(sample)
+    fun publishFix(fix: DeviceGnssFix) {
+        current.value = Update.Fix(fix)
     }
 
     fun searchingStatus(label: String = "Searching") =
         OwnshipSourceStatusUpdate(
             sourceId = SourceId,
             connectionState = SourceConnectionState.Searching,
-            enabled = true,
-            statusLabel = label,
-        )
-
-    fun connectedStatus(label: String = "GPS fix") =
-        OwnshipSourceStatusUpdate(
-            sourceId = SourceId,
-            connectionState = SourceConnectionState.Connected,
             enabled = true,
             statusLabel = label,
         )
@@ -79,11 +69,4 @@ object AndroidGpsSource {
             statusLabel = label,
         )
 
-    fun failedStatus(label: String) =
-        OwnshipSourceStatusUpdate(
-            sourceId = SourceId,
-            connectionState = SourceConnectionState.Failed,
-            enabled = false,
-            statusLabel = label,
-        )
 }

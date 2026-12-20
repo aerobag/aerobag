@@ -7,7 +7,7 @@ use app_ui_contracts::session::UiPlaybackPanelState;
 use crate::{
     map_follow::{MapFollowSessionState, MapFollowUiState},
     ownship::{
-        push_sample, refresh_at, register_source, select_source, set_policy,
+        push_sample_at, refresh_at, register_source, select_source, set_policy,
         set_source_power_paused, set_source_power_sleeping, update_source_status, OwnshipPolicy,
         OwnshipSelectionCommand, OwnshipSelectionPolicy, OwnshipSourceId, OwnshipSourceKind,
         OwnshipSourceRegistration, OwnshipSourceStatusUpdate, OwnshipState, OwnshipUiState,
@@ -226,8 +226,8 @@ impl SituationController {
         self.note_change();
     }
 
-    pub fn push_sample(&mut self, sample: SituationSample) {
-        self.model.ownship = push_sample(&self.model.ownship, sample);
+    pub fn push_sample(&mut self, sample: SituationSample, now_epoch_ms: i64) {
+        self.model.ownship = push_sample_at(&self.model.ownship, sample, now_epoch_ms);
         self.note_change();
     }
 

@@ -1054,6 +1054,37 @@ app.innerHTML = `
     ))
 }
 
+fn diagram_diagnostics(source: &AssetSource) -> anyhow::Result<Vec<BuildDiagnosticEntry>> {
+    let path = source.asset_root.join(TPP_DIAGRAM_AUDIT);
+    let reports: Vec<AirportDiagramReport> = serde_json::from_slice(
+        &fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
+    )?;
+    let packages = read_package_outputs(&source.package_outputs_path)?;
+    let [package] = packages.as_slice() else {
+        bail!("expected one regional TPP package");
+    };
+    let product = zip_stem(&package.zip)?;
+    let cycle = package_version_from_filename(&package.zip)?;
+    Ok(reports
+        .into_iter()
+        .filter_map(|report| {
+            let reason = report.rejection?;
+            Some(BuildDiagnosticEntry {
+                product: product.clone(),
+                cycle: Some(cycle.clone()),
+                severity: "WARNING".into(),
+                code: "airport_diagram_unverified".into(),
+                message: format!(
+                    "{} {}: published without ownship overlay: {reason}",
+                    report.airport, report.pdf_name
+                ),
+                expected: None,
+                actual: None,
+            })
+        })
+        .collect())
+}
+
 pub(super) fn write_product_build_diagnostics(
     build_root: &Path,
     as_of_date: NaiveDate,
@@ -1061,6 +1092,10 @@ pub(super) fn write_product_build_diagnostics(
 ) -> anyhow::Result<Option<CurrentDiagnosticsEntry>> {
     let mut errors = Vec::new();
     for (task_id, task_value) in task_values {
+        if let ProductTaskValue::FingerprintedTppSource { source, .. } = task_value {
+            errors.extend(diagram_diagnostics(source)?);
+            continue;
+        }
         if !task_id.ends_with(":vectors") {
             continue;
         }

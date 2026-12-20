@@ -99,7 +99,7 @@ pub use altitude_planner::{
     TrajectoryRouteLeg, VerticalPerformancePoint,
 };
 pub use app_ui_contracts::session::{
-    UiNavigationPageId, UiNavigationPageOption, UiNavigationPageState,
+    NativePositionInput, UiNavigationPageId, UiNavigationPageOption, UiNavigationPageState,
 };
 pub use app_ui_contracts::tour::{UiTourAction, UiTourCommand};
 pub use barometer::{BarometerReading, FlightDataCommand, FlightDataEditor};
@@ -345,12 +345,13 @@ pub use session::{
     perform_ownship_text_action_in_session, perform_settings_action_in_session,
     perform_status_action_in_session, perform_time_display_action_in_session,
     play_playback_in_session, prepare_nexrad_tile_in_session, project_flight_plan_route_in_session,
-    push_situation_sample_in_session, query_flight_plan_in_session,
-    record_offline_package_preferences_in_session, record_session_serialized_payload_bytes,
-    register_ownship_source_in_session, render_terrain_overlay_tile_by_key_in_session,
-    render_terrain_overlay_tile_in_session, render_terrain_overlay_tiles_in_session,
-    report_cloud_event_stream_event_in_session, report_live_feed_acquisition_phase_in_session,
-    report_live_feed_connection_event_in_session, report_session_resource_failure_in_session,
+    push_native_position_in_session, push_situation_sample_in_session,
+    query_flight_plan_in_session, record_offline_package_preferences_in_session,
+    record_session_serialized_payload_bytes, register_ownship_source_in_session,
+    render_terrain_overlay_tile_by_key_in_session, render_terrain_overlay_tile_in_session,
+    render_terrain_overlay_tiles_in_session, report_cloud_event_stream_event_in_session,
+    report_live_feed_acquisition_phase_in_session, report_live_feed_connection_event_in_session,
+    report_session_resource_failure_in_session,
     report_session_resource_failure_in_session_at_epoch_ms,
     resolve_chart_asset_resource_in_session, resolve_metar_manifest_in_session,
     resolve_nav_db_artifact_candidates_in_session, restore_chart_page_state_in_session,

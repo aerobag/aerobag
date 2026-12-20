@@ -181,6 +181,30 @@ export type FlightDataActionLayout = "rows" | "columns";
 
 export type FlightDataCommand = { available: boolean; kind: "observe"; observed_epoch_ms: number; pressure_hpa?: number | null; received_epoch_ms: number } | { editor_id: string; input: string; kind: "set_input" } | { action_id: string; editor_id: string; kind: "editor_action" };
 
+export type DeviceGnssFix = {
+  bearing_accuracy_deg?: number | null;
+  bearing_deg?: number | null;
+  callback_elapsed_ms: number;
+  ellipsoid_accuracy_m?: number | null;
+  ellipsoid_altitude_m?: number | null;
+  fix_elapsed_ms: number;
+  fix_utc_epoch_ms: number;
+  horizontal_accuracy_m: number;
+  latitude: number;
+  longitude: number;
+  mock: boolean;
+  msl_accuracy_m?: number | null;
+  msl_altitude_m?: number | null;
+  msl_from_geoid: boolean;
+  satellite_status_elapsed_ms?: number | null;
+  satellites_used?: number | null;
+  source_id: string;
+  speed_accuracy_mps?: number | null;
+  speed_mps?: number | null;
+};
+
+export type NativePositionInput = { delivered_elapsed_ms: number; delivered_epoch_ms: number; fix: DeviceGnssFix; kind: "gnss" } | { altitude_msl_ft: number; epoch_ms: number; ground_speed_kt: number; kind: "simulation"; latitude: number; longitude: number; source_id: string; track_deg_true: number };
+
 export type FlightDataEditorAction = {
   disabled_reason?: string | null;
   enabled: boolean;

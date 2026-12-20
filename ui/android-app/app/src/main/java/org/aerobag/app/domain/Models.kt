@@ -773,22 +773,6 @@ data class SituationControlMenuItem(
     val disabledReason: String? = null,
 )
 
-data class SituationSample(
-    val sourceId: String,
-    val sourceKind: OwnshipSourceKind,
-    val eventTimeEpochMs: Long,
-    val receivedTimeEpochMs: Long,
-    val position: LatLonPoint? = null,
-    val horizontalAccuracyM: Double? = null,
-    val verticalAccuracyM: Double? = null,
-    val trackDegTrue: Double? = null,
-    val headingDegTrue: Double? = null,
-    val groundSpeedKt: Double? = null,
-    val altitudeMslFt: Double? = null,
-    val pressureAltitudeFt: Double? = null,
-    val verticalSpeedFpm: Double? = null,
-)
-
 data class OwnshipSourceRegistration(
     val sourceId: String,
     val sourceKind: OwnshipSourceKind,

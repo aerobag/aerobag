@@ -262,7 +262,7 @@ pub fn build_cycle(config: &ProductBuildConfig) -> anyhow::Result<PathBuf> {
             let package_id = format!("tpp-{region_id}-package");
             pending_tasks.push(GraphScheduledTask {
                 id: plan_id,
-                deps: vec!["tpp-fetch".to_string()],
+                deps: vec!["tpp-fetch".to_string(), "data-base".to_string()],
                 weight: LIGHT_TASK_WEIGHT,
                 kind: ScheduledTaskKind::TppPlan { region: *region },
             });
@@ -462,6 +462,10 @@ pub fn build_cycle(config: &ProductBuildConfig) -> anyhow::Result<PathBuf> {
                         })
                     }
                     ScheduledTaskKind::TppPlan { region } => {
+                        let Some(TaskValue::BaseData(base)) = task_values_snapshot.get("data-base")
+                        else {
+                            bail!("missing airport diagram runway survey");
+                        };
                         let source_fetch = match task_values_snapshot.get("tpp-fetch") {
                             Some(TaskValue::TppFetch { record }) => record,
                             _ => unreachable!("tpp-fetch dependency should have completed"),
@@ -474,6 +478,7 @@ pub fn build_cycle(config: &ProductBuildConfig) -> anyhow::Result<PathBuf> {
                             region,
                             &source_urls_path,
                             &source_fetch,
+                            base.survey.fingerprint(),
                             &tpp_versions[&region_id],
                         )?;
                         if let Some(cached) =
@@ -490,8 +495,8 @@ pub fn build_cycle(config: &ProductBuildConfig) -> anyhow::Result<PathBuf> {
                             &config,
                             region,
                             &source_urls_path,
-                            config.fetch_jobs,
-                            Some(&source_fetch),
+                            &source_fetch,
+                            &base.survey,
                         )
                         .map(
                             |(record, source_root, plan, source_content_fingerprint)| {
@@ -575,6 +580,7 @@ pub fn build_cycle(config: &ProductBuildConfig) -> anyhow::Result<PathBuf> {
                             &config,
                             region,
                             &plan_record,
+                            &plan,
                             &unit_records,
                         )?;
                         let cache_hit = record.cache_hit;
@@ -659,54 +665,19 @@ pub fn build_cycle(config: &ProductBuildConfig) -> anyhow::Result<PathBuf> {
                             ),
                         })
                     }
-                    ScheduledTaskKind::DataBase => build_data_nodes(
-                        &config,
-                        &source_urls_dir,
-                        "data-base",
-                    )
-                    .and_then(|records| {
-                        let data_record = records
-                            .iter()
-                            .find(|record| record.name == "data-base")
-                            .cloned()
-                            .context("data-base task missing data node record")?;
-                        let staging_record = records
-                            .iter()
-                            .find(|record| record.name == "data-input-staging")
-                            .cloned()
-                            .context("data-base task missing data input staging node record")?;
-                        let zip = resolve_artifact_path(&config, output_path(&data_record, "zip")?);
-                        let intermediate_sqlite_db =
-                            resolve_artifact_path(&config, sqlite_output_path(&data_record)?);
-                        let source_input_dir = resolve_artifact_path(
-                            &config,
-                            output_path(&staging_record, "staged_input_dir")?,
-                        );
+                    ScheduledTaskKind::DataBase => {
+                        let (node_records, base) = build_base_data(&config, &source_urls_dir)?;
                         Ok(TaskCompletion {
-                            node_records: records,
-                            value: TaskValue::FingerprintedData {
-                                intermediate_sqlite_db,
-                                source_input_dir,
-                                zip,
-                                fingerprint: data_record.fingerprint,
-                            },
+                            node_records,
+                            value: TaskValue::BaseData(base),
                             completion_detail: "cache_or_rebuild".to_string(),
                         })
-                    }),
+                    }
                     ScheduledTaskKind::DataMatch => {
-                        let raw_data = match task_values_snapshot.get("data-base") {
-                            Some(TaskValue::FingerprintedData {
-                                intermediate_sqlite_db,
-                                source_input_dir,
-                                zip,
-                                fingerprint,
-                            }) => (
-                                intermediate_sqlite_db.clone(),
-                                source_input_dir.clone(),
-                                zip.clone(),
-                                fingerprint.clone(),
-                            ),
-                            _ => unreachable!("data-base dependency should have completed"),
+                        let Some(TaskValue::BaseData(raw_data)) =
+                            task_values_snapshot.get("data-base")
+                        else {
+                            bail!("missing data-base output");
                         };
                         let tpp_sources = Region::ALL
                             .iter()
@@ -724,10 +695,10 @@ pub fn build_cycle(config: &ProductBuildConfig) -> anyhow::Result<PathBuf> {
                             .collect::<anyhow::Result<Vec<_>>>()?;
                         let record = build_data_match_node(
                             &config,
-                            &raw_data.0,
-                            &raw_data.2,
+                            &raw_data.intermediate_sqlite_db,
+                            &raw_data.zip,
                             &data_version,
-                            &raw_data.3,
+                            &raw_data.fingerprint,
                             &tpp_sources,
                         )?;
                         let cache_hit = record.cache_hit;
@@ -739,7 +710,7 @@ pub fn build_cycle(config: &ProductBuildConfig) -> anyhow::Result<PathBuf> {
                             node_records: vec![record],
                             value: TaskValue::FingerprintedData {
                                 intermediate_sqlite_db,
-                                source_input_dir: raw_data.1,
+                                source_input_dir: raw_data.source_input_dir,
                                 zip,
                                 fingerprint,
                             },

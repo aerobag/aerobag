@@ -59,6 +59,7 @@ fn session_schema() -> Value {
     add_definition::<session::FlightDataBannerModel>(&mut root, "FlightDataBannerModel");
     add_definition::<session::MapInspectionCommand>(&mut root, "MapInspectionCommand");
     add_definition::<session::FlightDataCommand>(&mut root, "FlightDataCommand");
+    add_definition::<session::NativePositionInput>(&mut root, "NativePositionInput");
     add_definition::<session::GeographicLineAnnotation>(&mut root, "GeographicLineAnnotation");
     add_definition::<session::MapLayerId>(&mut root, "MapLayerId");
     add_definition::<session::DebugFlagId>(&mut root, "DebugFlagId");
@@ -209,6 +210,8 @@ fn main() {
                 "FlightDataEditor",
                 "FlightDataActionLayout",
                 "FlightDataCommand",
+                "DeviceGnssFix",
+                "NativePositionInput",
                 "FlightDataEditorAction",
                 "FlightDataInputCorrection",
                 "FlightPlanWeatherBadgeUiView",
@@ -298,6 +301,7 @@ fn main() {
             tagged_unions: &[
                 ("UiStatusPlatformEffect", "kind"),
                 ("FlightDataCommand", "kind"),
+                ("NativePositionInput", "kind"),
                 ("UiSettingsPageBlock", "kind"),
                 ("ReceiverHostEvent", "kind"),
                 ("ReceiverInventoryResult", "kind"),

@@ -12,6 +12,11 @@ python3-pil
 python3-pypdf
 imagemagick
 ghostscript
+mono-runtime
+mono-mcs
+libmono-sqlite4.0-cil
+libmono-system-drawing4.0-cil
+libgdiplus
 libimage-exiftool-perl
 poppler-utils
 sqlite3

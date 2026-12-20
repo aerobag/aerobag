@@ -20,7 +20,7 @@ use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
 use preprocessor_core::{Region, RunPaths};
 use preprocessor_fetch::{
     copy_source_urls_provenance, hash_file, prefetch_archives_with_provenance,
-    read_source_prefetch_requests_jsonl, FetchCacheConfig, PrefetchRequest,
+    read_source_prefetch_requests_jsonl, FetchCacheConfig,
 };
 use preprocessor_tools::{
     append_pngs_vertical, command_output_diagnostic_summary, flatten_png_onto_white,
@@ -28,6 +28,10 @@ use preprocessor_tools::{
 };
 use serde::{Deserialize, Serialize};
 
+mod airport_diagram;
+pub use airport_diagram::{diagram_recipe, AirportDiagramReport};
+mod runway_survey;
+pub use runway_survey::RunwaySurvey;
 mod package;
 mod thumbnail;
 pub use package::{
@@ -37,10 +41,7 @@ pub use package::{
 use package::{package_region, package_region_versioned};
 pub use thumbnail::{write_tpp_thumbnail, write_tpp_thumbnail_from_source};
 
-const TPP_AIRPORT_DIAGRAMS_URL: &str =
-    "https://www.outerworldapps.com/WairToNowWork/avare_aptdiags.php";
 const TPP_BASIC_PIPELINE_VERSION: &str = "basic-v6-cardinal-text-orientation";
-const TPP_AIRPORT_DIAGRAM_PIPELINE_VERSION: &str = "airport-diagram-v4-text-orientation-fallback";
 const TPP_CONTINUED_PIPELINE_VERSION: &str = "continued-v7-cardinal-text-orientation";
 const TPP_GEOTAGGED_PIPELINE_VERSION: &str = "geotagged-v2-dstalpha";
 const TPP_MINIMUM_PIPELINE_VERSION: &str = "minimum-v1";
@@ -66,6 +67,7 @@ fn tpp_record_is_deleted(record: roxmltree::Node<'_, '_>) -> bool {
 #[derive(Debug, Clone)]
 pub struct NativeTppRunRequest {
     pub region: Region,
+    pub survey_db: PathBuf,
     pub source_repo: PathBuf,
     pub run_root: PathBuf,
     pub prefetch_source_urls: Option<PathBuf>,
@@ -127,6 +129,23 @@ enum PlateRenderKind {
     Basic,
 }
 
+impl PlateRecord {
+    fn special_render_kind(&self) -> Option<PlateRenderKind> {
+        match self.chart_code.as_str() {
+            "APD" => Some(PlateRenderKind::AirportDiagram),
+            "MIN" => Some(PlateRenderKind::Minimum),
+            "HOT" => Some(PlateRenderKind::Basic),
+            _ => None,
+        }
+    }
+
+    fn render_kind(&self, facts: &PdfPlanningFacts) -> anyhow::Result<PlateRenderKind> {
+        self.special_render_kind()
+            .or(facts.non_special_render_kind)
+            .with_context(|| format!("missing render-kind facts for {}", self.pdf_name))
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 enum PlateRotation {
     None,
@@ -153,110 +172,6 @@ impl PlateRotation {
             Self::HalfTurn => 180,
             Self::CounterClockwise90 => 270,
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
-struct AirportDiagramGeoref {
-    pixel_x_from_lon: f64,
-    pixel_x_from_lat: f64,
-    pixel_x_offset: f64,
-    pixel_y_from_lon: f64,
-    pixel_y_from_lat: f64,
-    pixel_y_offset: f64,
-}
-
-// Source values are checked for finiteness when parsed, so the usual NaN caveat
-// that prevents f64 from implementing Eq does not apply to this internal value.
-impl Eq for AirportDiagramGeoref {}
-
-impl AirportDiagramGeoref {
-    fn from_source_inverse(values: &[&str]) -> anyhow::Result<Self> {
-        let values = values
-            .iter()
-            .map(|value| value.parse::<f64>())
-            .collect::<Result<Vec<_>, _>>()
-            .context("invalid airport-diagram inverse transform")?;
-        let [a, b, c, d, e, f] = values.as_slice() else {
-            bail!(
-                "airport-diagram inverse transform has {} values, expected 6",
-                values.len()
-            );
-        };
-        if values.iter().any(|value| !value.is_finite()) {
-            bail!("airport-diagram inverse transform contains a non-finite value");
-        }
-        let scale = f64::from(TPP_RENDER_DPI) / TPP_AIRPORT_DIAGRAM_GEOREF_SOURCE_DPI;
-        Ok(Self {
-            pixel_x_from_lon: a * scale,
-            pixel_x_from_lat: c * scale,
-            pixel_x_offset: e * scale,
-            pixel_y_from_lon: b * scale,
-            pixel_y_from_lat: d * scale,
-            pixel_y_offset: f * scale,
-        })
-    }
-
-    fn north_up_rotation(self) -> PlateRotation {
-        let north_x = self.pixel_x_from_lat;
-        let north_y = self.pixel_y_from_lat;
-        if north_x.abs() > north_y.abs() {
-            if north_x < 0.0 {
-                PlateRotation::Clockwise90
-            } else {
-                PlateRotation::CounterClockwise90
-            }
-        } else if north_y > 0.0 {
-            PlateRotation::HalfTurn
-        } else {
-            PlateRotation::None
-        }
-    }
-
-    fn rotated(self, rotation: PlateRotation, width: u32, height: u32) -> Self {
-        let max_x = f64::from(width.saturating_sub(1));
-        let max_y = f64::from(height.saturating_sub(1));
-        match rotation {
-            PlateRotation::None => self,
-            PlateRotation::Clockwise90 => Self {
-                pixel_x_from_lon: -self.pixel_y_from_lon,
-                pixel_x_from_lat: -self.pixel_y_from_lat,
-                pixel_x_offset: max_y - self.pixel_y_offset,
-                pixel_y_from_lon: self.pixel_x_from_lon,
-                pixel_y_from_lat: self.pixel_x_from_lat,
-                pixel_y_offset: self.pixel_x_offset,
-            },
-            PlateRotation::HalfTurn => Self {
-                pixel_x_from_lon: -self.pixel_x_from_lon,
-                pixel_x_from_lat: -self.pixel_x_from_lat,
-                pixel_x_offset: max_x - self.pixel_x_offset,
-                pixel_y_from_lon: -self.pixel_y_from_lon,
-                pixel_y_from_lat: -self.pixel_y_from_lat,
-                pixel_y_offset: max_y - self.pixel_y_offset,
-            },
-            PlateRotation::CounterClockwise90 => Self {
-                pixel_x_from_lon: self.pixel_y_from_lon,
-                pixel_x_from_lat: self.pixel_y_from_lat,
-                pixel_x_offset: self.pixel_y_offset,
-                pixel_y_from_lon: -self.pixel_x_from_lon,
-                pixel_y_from_lat: -self.pixel_x_from_lat,
-                pixel_y_offset: max_x - self.pixel_x_offset,
-            },
-        }
-    }
-
-    fn to_comment(self) -> String {
-        // Keep the conventional affine ordering: A, B, C, D, E, F.
-        [
-            self.pixel_x_from_lon,
-            self.pixel_y_from_lon,
-            self.pixel_x_from_lat,
-            self.pixel_y_from_lat,
-            self.pixel_x_offset,
-            self.pixel_y_offset,
-        ]
-        .map(|value| value.to_string())
-        .join("|")
     }
 }
 
@@ -303,19 +218,27 @@ impl TppRenderUnitPlan {
         &self.id
     }
 
-    pub fn source_pdf_names(&self) -> Vec<&str> {
-        let mut names = BTreeSet::new();
+    fn plates(&self) -> &[PlannedPlate] {
         match &self.task {
-            PlannedPlateTask::Single(plate) => {
-                names.insert(plate.record.pdf_name.as_str());
-            }
-            PlannedPlateTask::Continued(group) => {
-                for member in &group.members {
-                    names.insert(member.record.pdf_name.as_str());
-                }
-            }
+            PlannedPlateTask::Single(plate) => std::slice::from_ref(plate),
+            PlannedPlateTask::Continued(group) => &group.members,
         }
-        names.into_iter().collect()
+    }
+
+    pub fn source_pdf_names(&self) -> Vec<&str> {
+        self.plates()
+            .iter()
+            .map(|plate| plate.record.pdf_name.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    pub fn diagram_inputs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.plates()
+            .iter()
+            .filter(|p| p.render_kind == PlateRenderKind::AirportDiagram)
+            .map(|p| (p.record.pdf_name.as_str(), p.pdf_hash.as_str()))
     }
 }
 
@@ -340,8 +263,8 @@ struct PlannedPlate {
     pdf_hash: String,
     render_kind: PlateRenderKind,
     rotation: PlateRotation,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    airport_diagram_georef: Option<AirportDiagramGeoref>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    runways: Vec<runway_survey::Runway>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     minimum_pages: Vec<u32>,
 }
@@ -389,17 +312,6 @@ pub fn run_native_tpp(request: &NativeTppRunRequest) -> anyhow::Result<NativeTpp
     })
 }
 
-pub fn tpp_prefetch_requests(source_urls_path: &Path) -> anyhow::Result<Vec<PrefetchRequest>> {
-    let mut requests = read_source_prefetch_requests_jsonl(source_urls_path)?;
-    if !requests
-        .iter()
-        .any(|request| request.url == TPP_AIRPORT_DIAGRAMS_URL)
-    {
-        requests.push(PrefetchRequest::new(TPP_AIRPORT_DIAGRAMS_URL));
-    }
-    Ok(requests)
-}
-
 pub fn render_native_tpp(request: &NativeTppRunRequest) -> anyhow::Result<NativeTppRenderResult> {
     let paths = RunPaths::new(&request.run_root);
     fs::create_dir_all(&paths.logs).context("failed to create logs dir")?;
@@ -417,7 +329,7 @@ pub fn render_native_tpp(request: &NativeTppRunRequest) -> anyhow::Result<Native
     if let Some(source_urls_path) = &request.prefetch_source_urls {
         let start = Instant::now();
         copy_source_urls_provenance(source_urls_path, &provenance_dir)?;
-        let requests = tpp_prefetch_requests(source_urls_path)?;
+        let requests = read_source_prefetch_requests_jsonl(source_urls_path)?;
         prefetch_archives_with_provenance(
             &requests,
             &work_dir,
@@ -430,7 +342,8 @@ pub fn render_native_tpp(request: &NativeTppRunRequest) -> anyhow::Result<Native
     }
 
     let render_start = Instant::now();
-    render_tpp_region(&work_dir, request.region, request.render_jobs)?;
+    let survey = RunwaySurvey::load(&request.survey_db)?;
+    render_tpp_region(&work_dir, request.region, request.render_jobs, &survey)?;
     clean_tpp_transient_work_files(&work_dir)?;
     let render_elapsed_ms = render_start.elapsed().as_millis();
 
@@ -528,28 +441,66 @@ fn is_tpp_intermediate_tiff(path: &Path) -> bool {
         .any(|component| component.as_os_str() == "plates")
 }
 
-fn render_tpp_region(work_dir: &Path, region: Region, render_jobs: usize) -> anyhow::Result<()> {
-    let plan = plan_tpp_region_render(work_dir, work_dir, region)?;
+fn render_tpp_region(
+    work_dir: &Path,
+    region: Region,
+    render_jobs: usize,
+    survey: &RunwaySurvey,
+) -> anyhow::Result<()> {
+    let plan = plan_tpp_region_render(work_dir, work_dir, region, survey)?;
     render_planned_units_parallel(work_dir, plan.units, render_jobs)
+}
+
+/// An offline, APD-only production run for comparing decoder/FAA editions.
+pub fn audit_airport_diagrams(
+    xml: &Path,
+    pdf_root: &Path,
+    work_dir: &Path,
+    jobs: usize,
+    survey: &RunwaySurvey,
+) -> anyhow::Result<()> {
+    let mut diagrams = parse_plates(xml, None)?;
+    diagrams.retain(|plate| plate.chart_code == "APD");
+    anyhow::ensure!(
+        !diagrams.is_empty(),
+        "no airport diagrams in {}",
+        xml.display()
+    );
+    let plan = plan_plates(pdf_root, diagrams, survey)?;
+    fs::create_dir(work_dir).context("use a new directory for each audit")?;
+    for unit in &plan.units {
+        for pdf in unit.source_pdf_names() {
+            hard_link_or_copy_file(&pdf_root.join(pdf), &work_dir.join(pdf))?;
+        }
+    }
+    render_planned_units_parallel(work_dir, plan.units, jobs)
 }
 
 pub fn plan_tpp_region_render(
     metadata_dir: &Path,
     pdf_root: &Path,
     region: Region,
+    survey: &RunwaySurvey,
 ) -> anyhow::Result<TppRegionRenderPlan> {
     if metadata_dir == pdf_root {
         uppercase_pdf_names(pdf_root)?;
     }
     let xml_path = metadata_dir.join("d-TPP_Metafile.xml");
-    let plates = parse_region_plates(&xml_path, region)?;
+    let plates = parse_plates(&xml_path, Some(region))?;
+    plan_plates(pdf_root, plates, survey)
+}
+
+fn plan_plates(
+    pdf_root: &Path,
+    plates: Vec<PlateRecord>,
+    survey: &RunwaySurvey,
+) -> anyhow::Result<TppRegionRenderPlan> {
     let tasks = build_plate_tasks(plates);
-    let ad_tags = read_airport_diagram_tags(&pdf_root.join("avare_aptdiags.php"))?;
     let minimum_pages = collect_minimum_pages_by_plate(pdf_root, &tasks)?;
-    let pdf_facts = collect_pdf_planning_facts(pdf_root, &tasks, &ad_tags)?;
+    let pdf_facts = collect_pdf_planning_facts(pdf_root, &tasks)?;
     let units = tasks
         .into_iter()
-        .map(|task| plan_plate_task(&ad_tags, &minimum_pages, &pdf_facts, task))
+        .map(|task| plan_plate_task(&minimum_pages, &pdf_facts, survey, task))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let text_orientation_rotations = collect_text_orientation_audit(&units, &pdf_facts)?;
     Ok(TppRegionRenderPlan {
@@ -690,20 +641,22 @@ fn build_plate_tasks(plates: Vec<PlateRecord>) -> Vec<PlateTask> {
 }
 
 fn plan_plate_task(
-    ad_tags: &std::collections::HashMap<String, AirportDiagramGeoref>,
     minimum_pages: &BTreeMap<(String, String), Vec<u32>>,
     pdf_facts: &BTreeMap<String, PdfPlanningFacts>,
+    survey: &RunwaySurvey,
     task: PlateTask,
 ) -> anyhow::Result<TppRenderUnitPlan> {
+    let plan = |plate: PlateRecord| {
+        let runways = survey.runways(&plate.apt_id);
+        plan_plate(minimum_pages, pdf_facts, plate, runways)
+    };
     let planned_task = match task {
-        PlateTask::Single(plate) => {
-            PlannedPlateTask::Single(plan_plate(ad_tags, minimum_pages, pdf_facts, plate)?)
-        }
+        PlateTask::Single(plate) => PlannedPlateTask::Single(plan(plate)?),
         PlateTask::Continued(group) => {
             let mut members = group
                 .members
                 .into_iter()
-                .map(|plate| plan_plate(ad_tags, minimum_pages, pdf_facts, plate))
+                .map(plan)
                 .collect::<anyhow::Result<Vec<_>>>()?;
             let mut legacy_continued_outputs = Vec::new();
             for member in &members {
@@ -735,18 +688,9 @@ fn collect_text_orientation_audit(
 ) -> anyhow::Result<Vec<TppTextOrientationAuditEntry>> {
     let mut entries_by_pdf = BTreeMap::<String, TppTextOrientationAuditEntry>::new();
     for unit in units {
-        match &unit.task {
-            PlannedPlateTask::Single(plate) => {
-                if let Some(entry) = text_orientation_audit_entry(plate, pdf_facts)? {
-                    merge_text_orientation_audit_entry(&mut entries_by_pdf, entry)?;
-                }
-            }
-            PlannedPlateTask::Continued(group) => {
-                for plate in &group.members {
-                    if let Some(entry) = text_orientation_audit_entry(plate, pdf_facts)? {
-                        merge_text_orientation_audit_entry(&mut entries_by_pdf, entry)?;
-                    }
-                }
+        for plate in unit.plates() {
+            if let Some(entry) = text_orientation_audit_entry(plate, pdf_facts)? {
+                merge_text_orientation_audit_entry(&mut entries_by_pdf, entry)?;
             }
         }
     }
@@ -782,7 +726,6 @@ fn text_orientation_audit_entry(
     pdf_facts: &BTreeMap<String, PdfPlanningFacts>,
 ) -> anyhow::Result<Option<TppTextOrientationAuditEntry>> {
     if plate.rotation == PlateRotation::None
-        || plate.airport_diagram_georef.is_some()
         || !should_apply_text_orientation(&plate.record.chart_code, plate.render_kind)
     {
         return Ok(None);
@@ -819,7 +762,6 @@ fn text_orientation_audit_entry(
 fn collect_pdf_planning_facts(
     pdf_root: &Path,
     tasks: &[PlateTask],
-    ad_tags: &std::collections::HashMap<String, AirportDiagramGeoref>,
 ) -> anyhow::Result<BTreeMap<String, PdfPlanningFacts>> {
     #[derive(Debug, Default)]
     struct NeededFacts {
@@ -828,12 +770,8 @@ fn collect_pdf_planning_facts(
 
     let mut needed_by_pdf = BTreeMap::<String, NeededFacts>::new();
     for plate in plate_records_for_tasks(tasks) {
-        let output_name = plate_output_name(&plate.chart_code, &plate.state_id, &plate.chart_name);
         let needed = needed_by_pdf.entry(plate.pdf_name.clone()).or_default();
-        if plate.chart_code != "HOT"
-            && !output_name.starts_with("MIN-")
-            && !output_name.starts_with("APD-")
-        {
+        if plate.special_render_kind().is_none() {
             needed.geotag_classification = true;
         }
     }
@@ -862,28 +800,11 @@ fn collect_pdf_planning_facts(
 
     let mut orientation_pdf_names = BTreeSet::new();
     for plate in plate_records_for_tasks(tasks) {
-        let output_name = plate_output_name(&plate.chart_code, &plate.state_id, &plate.chart_name);
         let facts = facts_by_pdf
             .get(&plate.pdf_name)
             .with_context(|| format!("missing planning facts for {}", plate.pdf_name))?;
-        let render_kind = if plate.chart_code == "HOT" {
-            PlateRenderKind::Basic
-        } else if output_name.starts_with("MIN-") {
-            PlateRenderKind::Minimum
-        } else if output_name.starts_with("APD-") {
-            PlateRenderKind::AirportDiagram
-        } else {
-            facts
-                .non_special_render_kind
-                .with_context(|| format!("missing render-kind facts for {}", plate.pdf_name))?
-        };
-        let has_airport_diagram_georef =
-            render_kind == PlateRenderKind::AirportDiagram && ad_tags.contains_key(&plate.apt_id);
-        if should_measure_text_orientation(
-            &plate.chart_code,
-            render_kind,
-            has_airport_diagram_georef,
-        ) {
+        let render_kind = plate.render_kind(facts)?;
+        if should_apply_text_orientation(&plate.chart_code, render_kind) {
             orientation_pdf_names.insert(plate.pdf_name.clone());
         }
     }
@@ -931,8 +852,7 @@ fn collect_minimum_pages_by_plate(
 ) -> anyhow::Result<BTreeMap<(String, String), Vec<u32>>> {
     let mut apt_ids_by_pdf = BTreeMap::<String, BTreeSet<String>>::new();
     for plate in plate_records_for_tasks(tasks) {
-        let output_name = plate_output_name(&plate.chart_code, &plate.state_id, &plate.chart_name);
-        if output_name.starts_with("MIN-") {
+        if plate.special_render_kind() == Some(PlateRenderKind::Minimum) {
             apt_ids_by_pdf
                 .entry(plate.pdf_name.clone())
                 .or_default()
@@ -966,47 +886,26 @@ fn plate_records_for_tasks(tasks: &[PlateTask]) -> Vec<&PlateRecord> {
 }
 
 fn plan_plate(
-    ad_tags: &std::collections::HashMap<String, AirportDiagramGeoref>,
     minimum_pages: &BTreeMap<(String, String), Vec<u32>>,
     pdf_facts: &BTreeMap<String, PdfPlanningFacts>,
     plate: PlateRecord,
+    runways: &[runway_survey::Runway],
 ) -> anyhow::Result<PlannedPlate> {
     let output_name = plate_output_name(&plate.chart_code, &plate.state_id, &plate.chart_name);
     let facts = pdf_facts
         .get(&plate.pdf_name)
         .with_context(|| format!("missing planning facts for {}", plate.pdf_name))?;
-    let render_kind = if plate.chart_code == "HOT" {
-        PlateRenderKind::Basic
-    } else if output_name.starts_with("MIN-") {
-        PlateRenderKind::Minimum
-    } else if output_name.starts_with("APD-") {
-        PlateRenderKind::AirportDiagram
-    } else {
+    let render_kind = plate.render_kind(facts)?;
+    let rotation = if should_apply_text_orientation(&plate.chart_code, render_kind) {
         facts
-            .non_special_render_kind
-            .with_context(|| format!("missing render-kind facts for {}", plate.pdf_name))?
+            .text_orientation
+            .as_ref()
+            .with_context(|| format!("missing text-orientation facts for {}", plate.pdf_name))?
+            .rotation()?
+    } else {
+        PlateRotation::None
     };
-    let airport_diagram_georef = (render_kind == PlateRenderKind::AirportDiagram)
-        .then(|| ad_tags.get(&plate.apt_id).copied())
-        .flatten();
-    let rotation =
-        if render_kind == PlateRenderKind::AirportDiagram && airport_diagram_georef.is_some() {
-            // The latitude column of the affine is the image-space direction of north.
-            // FAA airport diagrams delivered sideways therefore identify their own
-            // required reading rotation without a separate page-orientation heuristic.
-            airport_diagram_georef
-                .map(AirportDiagramGeoref::north_up_rotation)
-                .unwrap_or(PlateRotation::None)
-        } else if should_apply_text_orientation(&plate.chart_code, render_kind) {
-            facts
-                .text_orientation
-                .as_ref()
-                .with_context(|| format!("missing text-orientation facts for {}", plate.pdf_name))?
-                .rotation()?
-        } else {
-            PlateRotation::None
-        };
-    let minimum_pages = if output_name.starts_with("MIN-") {
+    let minimum_pages = if render_kind == PlateRenderKind::Minimum {
         minimum_pages
             .get(&(plate.pdf_name.clone(), plate.apt_id.clone()))
             .cloned()
@@ -1016,9 +915,13 @@ fn plan_plate(
     };
     Ok(PlannedPlate {
         pdf_hash: facts.pdf_hash.clone(),
+        runways: if render_kind == PlateRenderKind::AirportDiagram {
+            runways.to_vec()
+        } else {
+            Vec::new()
+        },
         render_kind,
         rotation,
-        airport_diagram_georef,
         minimum_pages,
         record: plate,
         output_name,
@@ -1071,27 +974,7 @@ fn uppercase_pdf_names(work_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn read_airport_diagram_tags(
-    path: &Path,
-) -> anyhow::Result<std::collections::HashMap<String, AirportDiagramGeoref>> {
-    let text =
-        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let mut map = std::collections::HashMap::new();
-    for (line_index, line) in text.lines().enumerate() {
-        let tokens = line.split(',').collect::<Vec<_>>();
-        if tokens.len() < 13 {
-            continue;
-        }
-        // The source row contains a six-value pixel-to-coordinate transform followed by
-        // the six-value inverse transform used to place lat/lon positions on the diagram.
-        let georef = AirportDiagramGeoref::from_source_inverse(&tokens[7..13])
-            .with_context(|| format!("invalid airport-diagram row {}", line_index + 1))?;
-        map.insert(tokens[0].to_string(), georef);
-    }
-    Ok(map)
-}
-
-fn parse_region_plates(xml_path: &Path, region: Region) -> anyhow::Result<Vec<PlateRecord>> {
+fn parse_plates(xml_path: &Path, region: Option<Region>) -> anyhow::Result<Vec<PlateRecord>> {
     let text = fs::read_to_string(xml_path)
         .with_context(|| format!("failed to read {}", xml_path.display()))?;
     let document = roxmltree::Document::parse(&text)
@@ -1103,7 +986,9 @@ fn parse_region_plates(xml_path: &Path, region: Region) -> anyhow::Result<Vec<Pl
         .filter(|node| node.has_tag_name("state_code"))
     {
         let state_id = state.attribute("ID").unwrap_or("").trim().to_string();
-        if state_id.is_empty() || !region.state_codes().contains(&state_id.as_str()) {
+        if state_id.is_empty()
+            || region.is_some_and(|r| !r.state_codes().contains(&state_id.as_str()))
+        {
             continue;
         }
         for city in state
@@ -1169,10 +1054,11 @@ fn parse_region_plates(xml_path: &Path, region: Region) -> anyhow::Result<Vec<Pl
 
 fn make_resolved_plate(work_dir: &Path, plate: &PlannedPlate) -> anyhow::Result<()> {
     let pdf_path = work_dir.join(&plate.record.pdf_name);
-    if !pdf_path.is_file() {
-        eprintln!("warning: file not found {}", pdf_path.display());
-        return Ok(());
-    }
+    anyhow::ensure!(
+        pdf_path.is_file(),
+        "missing planned plate {}",
+        pdf_path.display()
+    );
 
     let output_name = &plate.output_name;
     let folder = plate_asset_folder(work_dir, &plate.record);
@@ -1180,7 +1066,7 @@ fn make_resolved_plate(work_dir: &Path, plate: &PlannedPlate) -> anyhow::Result<
         .with_context(|| format!("failed to create {}", folder.display()))?;
     let pdf_hash = &plate.pdf_hash;
 
-    if output_name.starts_with("MIN-") {
+    if plate.render_kind == PlateRenderKind::Minimum {
         let marker_path = plate_marker_path(&folder, output_name);
         let fingerprint = minimum_plate_fingerprint(pdf_hash, output_name, &plate.record.apt_id)?;
         invalidate_plate_prefix_if_stale(&folder, output_name, &marker_path, &fingerprint)?;
@@ -1246,23 +1132,24 @@ fn make_resolved_plate(work_dir: &Path, plate: &PlannedPlate) -> anyhow::Result<
         return Ok(());
     }
 
-    if output_name.starts_with("APD-") {
-        let georef_comment = plate
-            .airport_diagram_georef
-            .map(AirportDiagramGeoref::to_comment)
-            .unwrap_or_default();
-        let fingerprint = airport_diagram_fingerprint(pdf_hash, output_name, &georef_comment)?;
-        invalidate_single_plate_if_stale(&png_path, None, &marker_path, &fingerprint)?;
-        if png_path.is_file() {
+    if plate.render_kind == PlateRenderKind::AirportDiagram {
+        let report_path = AirportDiagramReport::path_for(work_dir, &plate.record.pdf_name);
+        let fingerprint =
+            preprocessor_fetch::hash_text(&serde_json::to_string(&(diagram_recipe()?, plate))?);
+        if marker_matches(&marker_path, &fingerprint)?
+            && png_path.is_file()
+            && AirportDiagramReport::read(&report_path, &plate.record.pdf_name, pdf_hash).is_ok()
+        {
             return Ok(());
         }
-        render_airport_diagram(
-            work_dir,
-            &pdf_path,
-            &png_path,
-            plate.airport_diagram_georef,
-            plate.rotation,
-        )?;
+        // The marker commits both outputs. A failed rerender must not leave
+        // a partial PNG paired with an earlier report.
+        remove_if_exists(&marker_path)?;
+        remove_if_exists(&report_path)?;
+        remove_if_exists(&png_path)?;
+        let report = airport_diagram::render(work_dir, &pdf_path, &png_path, plate)?;
+        fs::create_dir_all(report_path.parent().unwrap())?;
+        fs::write(report_path, serde_json::to_vec_pretty(&report)?)?;
         write_plate_marker(&marker_path, &fingerprint)?;
         return Ok(());
     }
@@ -1457,25 +1344,6 @@ fn render_minimum_plate(
     Ok(())
 }
 
-fn render_airport_diagram(
-    work_dir: &Path,
-    pdf_path: &Path,
-    png_path: &Path,
-    georef: Option<AirportDiagramGeoref>,
-    rotation: PlateRotation,
-) -> anyhow::Result<()> {
-    render_basic_png(work_dir, pdf_path, png_path, PlateRotation::None)?;
-    let (width, height) = image::image_dimensions(png_path)
-        .with_context(|| format!("failed to read dimensions from {}", png_path.display()))?;
-    let rotated_georef = georef.map(|value| value.rotated(rotation, width, height));
-    rotate_png_if_needed(work_dir, png_path, rotation)?;
-    let comment = rotated_georef
-        .map(AirportDiagramGeoref::to_comment)
-        .unwrap_or_default();
-    write_user_comment(work_dir, png_path, &comment)?;
-    Ok(())
-}
-
 fn render_geotagged_plate(
     work_dir: &Path,
     pdf_path: &Path,
@@ -1641,24 +1509,11 @@ fn detect_text_orientations(
     Ok(analyses)
 }
 
-fn should_measure_text_orientation(
-    chart_code: &str,
-    render_kind: PlateRenderKind,
-    has_airport_diagram_georef: bool,
-) -> bool {
-    chart_code != "HOT"
-        && render_kind != PlateRenderKind::Minimum
-        && !has_airport_diagram_georef
-        && should_apply_text_orientation(chart_code, render_kind)
-}
-
 fn should_apply_text_orientation(chart_code: &str, render_kind: PlateRenderKind) -> bool {
     chart_code != "HOT"
-        && (matches!(
-            render_kind,
-            PlateRenderKind::Basic | PlateRenderKind::AirportDiagram
-        ) || (render_kind == PlateRenderKind::Geotagged
-            && matches!(chart_code, "DP" | "ODP" | "STR")))
+        && (matches!(render_kind, PlateRenderKind::Basic)
+            || (render_kind == PlateRenderKind::Geotagged
+                && matches!(chart_code, "DP" | "ODP" | "STR")))
 }
 
 fn rotate_png_if_needed(
@@ -2056,21 +1911,6 @@ fn basic_plate_fingerprint(pdf_hash: &str, output_name: &str) -> anyhow::Result<
     ]))
 }
 
-fn airport_diagram_fingerprint(
-    pdf_hash: &str,
-    output_name: &str,
-    comment: &str,
-) -> anyhow::Result<String> {
-    let tools_hash = preprocessor_tools_source_hash()?;
-    Ok(hash_fingerprint_components(&[
-        TPP_AIRPORT_DIAGRAM_PIPELINE_VERSION,
-        pdf_hash,
-        output_name,
-        comment,
-        &tools_hash,
-    ]))
-}
-
 fn geotagged_plate_fingerprint(pdf_hash: &str, output_name: &str) -> anyhow::Result<String> {
     let tools_hash = preprocessor_tools_source_hash()?;
     Ok(hash_fingerprint_components(&[
@@ -2283,15 +2123,12 @@ fn hard_link_or_copy_file(from: &Path, to: &Path) -> anyhow::Result<()> {
 mod tests {
     use super::{
         build_plate_tasks, clean_tpp_transient_work_files, geotag_comment_from_gdalinfo,
-        parse_dms_coordinate, parse_region_plates, plan_plate,
-        resolved_continued_group_should_keep_separate, rotate_png_if_needed, AirportDiagramGeoref,
-        PdfPlanningFacts, PlannedPlate, PlateRecord, PlateRenderKind, PlateRotation, PlateTask,
+        parse_dms_coordinate, parse_plates, plan_plate,
+        resolved_continued_group_should_keep_separate, rotate_png_if_needed, PdfPlanningFacts,
+        PlannedPlate, PlateRecord, PlateRenderKind, PlateRotation, PlateTask,
     };
     use preprocessor_core::Region;
-    use std::{
-        collections::{BTreeMap, HashMap},
-        fs,
-    };
+    use std::{collections::BTreeMap, fs};
 
     #[test]
     fn parse_west_coordinate() {
@@ -2323,16 +2160,7 @@ mod tests {
     }
 
     #[test]
-    fn airport_diagram_plan_uses_georef_orientation() {
-        let georef = AirportDiagramGeoref::from_source_inverse(&[
-            "0",
-            "-49260.0000000028",
-            "-65580.0000000037",
-            "0",
-            "2728481.00000016",
-            "-5371284.5000003",
-        ])
-        .unwrap();
+    fn airport_diagram_orientation_is_deferred_to_its_pdf_renderer() {
         let plate = PlateRecord {
             apt_id: "RKS".to_string(),
             state_id: "WY".to_string(),
@@ -2349,16 +2177,10 @@ mod tests {
             },
         )]);
 
-        let planned = plan_plate(
-            &HashMap::from([("RKS".to_string(), georef)]),
-            &BTreeMap::new(),
-            &facts,
-            plate,
-        )
-        .unwrap();
+        let planned = plan_plate(&BTreeMap::new(), &facts, plate, &[]).unwrap();
 
-        assert_eq!(planned.rotation, PlateRotation::Clockwise90);
-        assert_eq!(planned.airport_diagram_georef, Some(georef));
+        assert_eq!(planned.render_kind, PlateRenderKind::AirportDiagram);
+        assert_eq!(planned.rotation, PlateRotation::None);
         assert!(super::text_orientation_audit_entry(&planned, &facts)
             .unwrap()
             .is_none());
@@ -2392,7 +2214,7 @@ mod tests {
             },
         )]);
 
-        let planned = plan_plate(&HashMap::new(), &BTreeMap::new(), &facts, plate).unwrap();
+        let planned = plan_plate(&BTreeMap::new(), &facts, plate, &[]).unwrap();
 
         assert_eq!(planned.rotation, PlateRotation::Clockwise90);
         let audit = super::text_orientation_audit_entry(&planned, &facts)
@@ -2461,7 +2283,7 @@ Lower Right (-8246604.366, 4994848.615) ( 74d 4'49.83\"W, 40d52'52.67\"N)
         )
         .unwrap();
 
-        let plates = parse_region_plates(&xml_path, Region::Nw).unwrap();
+        let plates = parse_plates(&xml_path, Some(Region::Nw)).unwrap();
 
         assert_eq!(plates.len(), 1);
         assert_eq!(plates[0].pdf_name, "SEA-RNAV16C.PDF");
@@ -2606,7 +2428,7 @@ Lower Right (-8246604.366, 4994848.615) ( 74d 4'49.83\"W, 40d52'52.67\"N)
             pdf_hash: "hash".to_string(),
             render_kind,
             rotation: PlateRotation::None,
-            airport_diagram_georef: None,
+            runways: Vec::new(),
             minimum_pages: Vec::new(),
         }
     }

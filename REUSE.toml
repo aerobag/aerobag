@@ -7,6 +7,21 @@ SPDX-FileCopyrightText = "2026 Aerobag contributors"
 SPDX-License-Identifier = "AGPL-3.0-or-later"
 
 [[annotations]]
+path = "product/preprocessor/preprocessor-tpp/scripts/airport-diagram/upstream/*"
+precedence = "override"
+SPDX-FileCopyrightText = "2015-2020 Mike Rieker"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+[[annotations]]
+path = [
+  "product/preprocessor/preprocessor-tpp/tests/fixtures/apd/*.PDF",
+  "product/preprocessor/preprocessor-tpp/tests/fixtures/apd/runways.sql",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "United States Government"
+SPDX-License-Identifier = "LicenseRef-US-Government-Public-Domain"
+
+[[annotations]]
 path = [
   "product/chart-metadata/ENR_A/**/*.geojson",
   "product/chart-metadata/ENR_H/**/*.geojson",

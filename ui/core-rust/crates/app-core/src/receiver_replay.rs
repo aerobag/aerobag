@@ -298,7 +298,8 @@ impl Reduction {
                     .ownship_at(clock)
                     .filter(|sample| self.sensors.receiver().ownship.as_ref() != Some(*sample))
                 {
-                    self.sensors.push_sample(sample.clone());
+                    self.sensors
+                        .push_sample(sample.clone(), clock.wall_epoch_ms);
                 }
                 self.sensors.update_source_status(live.source_status(clock));
                 self.sensors.refresh_ownship_at(clock.wall_epoch_ms);

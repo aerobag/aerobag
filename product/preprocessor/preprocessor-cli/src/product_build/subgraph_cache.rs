@@ -251,6 +251,18 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    // Simulate damage to a finished test cache. Unlink needs write permission
+    // on the containing directory, even when we own the file.
+    fn remove_cached_output(path: &Path) {
+        let parent = path.parent().unwrap();
+        let original = fs::metadata(parent).unwrap().permissions();
+        set_path_readonly(parent, false).unwrap();
+        // Running the suite as root would otherwise hide a read-only fixture.
+        assert!(!fs::metadata(parent).unwrap().permissions().readonly());
+        fs::remove_file(path).unwrap();
+        fs::set_permissions(parent, original).unwrap();
+    }
+
     fn config(root: &Path) -> ProductBuildConfig {
         ProductBuildConfig {
             chart_metadata_root: root.join("metadata"),
@@ -342,8 +354,7 @@ mod tests {
                 .join("cache/nodes")
                 .join(&child.name)
                 .join(&child.fingerprint);
-            set_tree_readonly(&dir, false).unwrap();
-            fs::remove_file(dir.join("build-record.json")).unwrap();
+            remove_cached_output(&dir.join("build-record.json"));
         }
         let cached = lookup_tpp_subgraph(&config, Region::Nw, &inputs)
             .unwrap()
@@ -563,7 +574,7 @@ mod tests {
                 &resolve_artifact_path(&config, output_path(&same, "work_dir").unwrap()),
                 "TEST.PDF",
             );
-            fs::remove_file(report).unwrap();
+            remove_cached_output(&report);
             assert!(
                 !build_tpp_render_unit_node(&config, "nw", &content, &source, unit)
                     .unwrap()
@@ -727,7 +738,7 @@ mod tests {
             assert_eq!(updated.fingerprint == rendered.fingerprint, should_reuse);
         }
         if code == "APD" {
-            fs::remove_file(warm_source.asset_root.join(TPP_DIAGRAM_AUDIT)).unwrap();
+            remove_cached_output(&warm_source.asset_root.join(TPP_DIAGRAM_AUDIT));
             assert!(lookup_tpp_subgraph(&config, Region::Nw, &inputs)
                 .unwrap()
                 .is_none());

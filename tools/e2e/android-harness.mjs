@@ -5,6 +5,7 @@
 import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { isShellTouch, SHELL_TOUCH_ERROR } from "./android-shell-input.mjs";
 import { journeyById } from "./release-journey-registry.mjs";
 import { findScrollTarget } from "./scroll-search.mjs";
 import { ANDROID_TRANSITION_EVIDENCE, androidObservationBackend, rejectObservationOverrides } from "./android-observation-contract.mjs";
@@ -35,7 +36,7 @@ const SEMANTIC_OBSERVATION_REQUEST_TIMEOUT_SECONDS = 0.9;
 const SEMANTIC_OBSERVATION_RECOVERY_TIMEOUT_SECONDS = 2.25;
 const SEMANTIC_ACTION_REQUEST_TIMEOUT_SECONDS = 2.25;
 const SEMANTIC_DRIVER_DEVICE_PORT = 19191;
-const SEMANTIC_DRIVER_PROTOCOL = "aerobag-semantic-driver/34";
+const SEMANTIC_DRIVER_PROTOCOL = "aerobag-semantic-driver/35";
 const SEMANTIC_DRIVER_PACKAGE = "org.aerobag.app.test";
 const STARTUP_PROJECTION_ID = "org.aerobag.app:id/e2e_startup_state_projection";
 const SEMANTIC_DRIVER_SERVICE =
@@ -45,6 +46,9 @@ const SEMANTIC_DRIVER_IME =
 const semanticDrivers = new Map();
 
 export function adbArgs(serial, args) {
+  if (["shell", "exec-out", "exec-in"].includes(args[0]) && isShellTouch(args.slice(1).join(" "))) {
+    throw new Error(SHELL_TOUCH_ERROR);
+  }
   return serial ? ["-s", serial, ...args] : args;
 }
 
@@ -193,11 +197,12 @@ function semanticDriverRequestTimedOut(response) {
 }
 
 function semanticDriverRequestBusy(response) {
-  // An incomplete response cannot prove that an action was rejected before
-  // delivery, even if part of its output mentions a busy request.
-  if (semanticDriverRequestTimedOut(response)) return false;
-  return (response.stdout ?? "").includes("semantic request busy") ||
-    (response.stderr ?? "").includes("503");
+  // curl --fail-with-body exits 22 on an HTTP error with a complete body.
+  // Only these driver responses prove rejection before dispatch.
+  // A timeout, a partial body or a bare HTTP 503 cannot authorize a replay.
+  if (response.status !== 22 || semanticDriverRequestTimedOut(response)) return false;
+  const message = response.stdout?.trim();
+  return message === "semantic request busy" || message === "projection provider busy";
 }
 
 export function semanticDriverObservationUnavailable(response) {
@@ -405,22 +410,38 @@ export function androidSemanticReadinessStateMatches(tag, node, expectedState = 
     node.visible === "true" && node["center-reachable"] === "true";
 }
 
-function androidPhysicalTapTarget(port, tag, expectedBounds, semanticPath) {
+function androidPhysicalTapTarget(port, tag, expectedBounds, semanticPath, point = null) {
   const query = new URLSearchParams({
     tag,
     bounds: expectedBounds,
     path: semanticPath,
   });
-  // Submit DOWN and UP as one timed gesture. `adb shell input tap` waits for
+  if (point) {
+    query.set("x", String(Math.round(point.screenX)));
+    query.set("y", String(Math.round(point.screenY)));
+  }
+  // Submit DOWN and UP as one timed gesture. A shell tap waits for
   // DOWN delivery before injecting UP, which turns a tap into a long press
   // whenever the target app is rendering a slow frame.
   const response = semanticDriverActionRequest(port, `/tap?${query}`);
   if (response.status !== 0) {
-    if (response.stdout.trim() === "physical tap target rejected") return null;
-    const detail = response.error?.message || response.stdout.trim() || response.stderr.trim();
+    if (response.status === 22 && response.stdout?.trim() === "physical tap target rejected") return null;
+    const detail = response.error?.message || response.stdout?.trim() || response.stderr?.trim();
     throw new Error(`persistent Android physical tap failed for ${tag}: ${detail}`);
   }
-  return response.stdout.trim() === "ok";
+  if (response.stdout.trim() !== "ok") {
+    throw new Error(`unexpected Android physical tap response for ${tag}: ${response.stdout.trim()}`);
+  }
+  return true;
+}
+
+// Map inspection and the second playback tap are tied to the *exact*
+// target from readiness. Never reacquire a replacement or change the point.
+export function tapRetainedAndroidTarget(serial, target, point = null) {
+  const tag = target.test_id ?? target["resource-id"];
+  if (!androidPhysicalTapTarget(
+    requiredSemanticDriver(serial).port, tag, target.bounds, target.semantic_path, point,
+  )) throw new Error(`Android physical tap target rejected for ${tag}`);
 }
 
 export function focusAndroidSemanticNode(
@@ -1443,20 +1464,6 @@ export async function scrollHorizontallyUntilTag(serial, tag, maxSwipes = 8) {
 
 export function pressKey(serial, keyCode) {
   adb(serial, ["shell", "input", "keyevent", keyCode]);
-}
-
-export function swipe(serial, startX, startY, endX, endY, durationMs = 450) {
-  adb(serial, [
-    "shell",
-    "input",
-    "touchscreen",
-    "swipe",
-    String(Math.round(startX)),
-    String(Math.round(startY)),
-    String(Math.round(endX)),
-    String(Math.round(endY)),
-    String(Math.round(durationMs)),
-  ]);
 }
 
 export function wakeAndUnlock(serial) {

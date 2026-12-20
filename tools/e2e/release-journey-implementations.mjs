@@ -413,7 +413,7 @@ async function chartBasicUse(runtime) {
 
   let dragProbe = null;
   const pannedViewport = await runtime.transition("chart pan", {
-    ready: () => runtime.driver.readElement("map-surface"),
+    ready: () => runtime.driver.readMapGestureTarget("drag"),
     act: async (readyElement) => {
       dragProbe = await runtime.driver.drag("map-surface", { x: -360, y: 240 }, readyElement);
     },

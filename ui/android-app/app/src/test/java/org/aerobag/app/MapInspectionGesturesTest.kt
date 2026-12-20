@@ -45,7 +45,7 @@ class MapInspectionGesturesTest {
     private val touching = mutableListOf<Boolean>()
     private val gestureLifecycle = mutableListOf<String>()
 
-    private fun render() {
+    private fun render(centerControlOnly: Boolean = false) {
         compose.setContent {
             MapSurfaceLayers(
                 modifier = Modifier.size(400.dp).testTag("map").mapGestureInput(
@@ -58,7 +58,9 @@ class MapInspectionGesturesTest {
                 ),
                 mapContent = {},
                 controls = {
-                    Box(Modifier.fillMaxSize().clickable { buttonClicks++ })
+                    val control = if (centerControlOnly) Modifier.align(Alignment.Center).size(64.dp)
+                        else Modifier.fillMaxSize()
+                    Box(control.clickable { buttonClicks++ })
                     if (open.value) MapInspectionOverlay(false, { open.value = false }) {
                         val scroll = rememberScrollState()
                         scrolled = scroll.value
@@ -71,6 +73,25 @@ class MapInspectionGesturesTest {
                     }
                 },
             )
+        }
+    }
+
+    @Test fun exposedMapReceivesTapsAndKeepsDragsThatCrossACenterControl() {
+        open.value = false
+        render(centerControlOnly = true)
+        val map = compose.onNodeWithTag("map")
+        map.performTouchInput { click(center) }
+        compose.runOnIdle { assertEquals(1, buttonClicks); assertEquals(0, taps) }
+        map.performTouchInput { click(Offset(width * .2f, center.y)) }
+        compose.runOnIdle { assertEquals(1, taps) }
+        map.performTouchInput {
+            swipe(Offset(width * .2f, center.y), Offset(width * .8f, center.y), durationMillis = 650L)
+        }
+        compose.runOnIdle {
+            assertTrue(transforms > 0)
+            assertEquals(1, gestures)
+            assertEquals(1, taps)
+            assertEquals(1, buttonClicks)
         }
     }
 

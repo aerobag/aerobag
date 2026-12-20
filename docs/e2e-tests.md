@@ -62,12 +62,11 @@ debugging fixture lifecycle behavior.
   - Captures the screen and verifies the plate canvas is visibly painted on the
     first open.
 - `android.raw-map-inspector-terrain-smoke`
-  - Centers the chart on KPLU, dismisses the search-opened airport inspector,
-    and physically taps an unoccupied point southeast of the airport.
-  - Verifies that the raw-click inspector selects `SPOT` and displays a terrain
-    elevation, exercising Android session-resource paging. This test requires
-    the ordinary NW terrain package and runs in the local full-publication
-    suite rather than the compact fixture CI matrix.
+  - Centers the chart on KPLU, dismisses the airport inspector and physically
+    taps a map point clear of the rendered controls. If Android selects a nearby
+    feature, the journey selects `SPOT` in the inspector.
+  - Requires the open inspector to show a numeric SPOT elevation. Use the NW
+    terrain package. The compact CI smoke publication lacks terrain.
 - `android.map-follow-ctr-gesture-smoke`
   - Performs the same route setup.
   - Enables the Bad Autopilot debug ownship source.
@@ -181,10 +180,9 @@ true after an action is sampled throughout a named stability interval rather
 than checked after a sleep. A gesture whose postcondition is relative to a
 pre-action viewport, scroll position, or other moving value must acquire that
 baseline through `runtime.stable(...)`; a single projection read is not a valid
-baseline. Local user actions have a three-second response
-budget; startup, resource loading, cloud convergence, and package sync use
-separate named budgets so increasing an external-operation allowance cannot
-hide an unresponsive button.
+baseline. Local user actions have a three-second response target and a six-second
+deadline. Startup, resource loading, cloud convergence and package sync use
+separate named budgets.
 
 An observation probe that throws is terminal by default. CDP failures,
 semantic-driver disconnects, malformed projections, and application errors
@@ -260,41 +258,43 @@ a fresh target, then optionally clears origin storage and navigates. It does not
 replacement app against workers left behind by `about:blank`, and it never
 retries a failed startup.
 
-The persistent Android semantic driver reads the actual accessibility tree
-rendered by Compose. Actions invoke the ordinary accessibility click or scroll
-operation on a visible, enabled rendered node; they do not invoke core actions
-directly or add random coordinate jitter. Keeping the driver process alive
-removes the roughly two-second cost and process-race exposure of each standalone
-`uiautomator dump`. Readiness records the exact semantic tag and screen bounds.
-The action endpoint accepts only that exact still-rendered node and invokes its
-ordinary accessibility action once; replacing or moving the node makes the
-action fail rather than triggering rediscovery, a coordinate fallback, or a
-retry. Text editing similarly focuses and replaces the exact held node, and
-submission requires focused readiness evidence. Animated scrolls are complete
-only after their rendered projection changes and then remains stable, so a
-following action cannot race a still-moving lazy list. Completion probes wait
-on accessibility events between reads so full Compose hierarchy traversal
-cannot starve the UI being tested.
+### Android physical gestures
 
-Exact semantic actions may act after one readiness sample because delivery
-revalidates that sample's semantic identity, path, bounds, and enabled state.
-Gestures that reuse coordinates do not have that guarantee and retain the
-multi-sample settled-geometry requirement. Frequently sampled scalar state,
-including startup/page identity and complete flight-plan row order, is exposed
-through fixed native view IDs backed by the current core snapshot. These probes
-must use exact view-ID lookup rather than repeatedly traversing the Compose tree;
-journeys then use the specific projected postcondition instead of treating an
-unrelated session revision as proof that an action worked.
+The persistent test driver reads the app's index of rendered controls. It
+checks process identity, revision, bounds, enablement and window focus again
+before dispatch. A normal tap can refresh stale evidence for the same control
+only after the driver explicitly rejects the target before input. Replay pause
+requires the exact control retained at Play. A replacement at the same position
+fails that action.
+
+Map inspection and panning use `driver.readMapGestureTarget`. One Android
+snapshot supplies the surface, controls and follow state. The driver picks an
+exposed point, clamps the drag endpoint inside the surface and checks the
+starting pixel against current obstacles immediately before dispatch. An
+instrument covering the center can leave other parts of the map usable.
+
+The driver submits a complete stroke to Android's `dispatchGesture` and waits
+for delivery. A cancellation or ambiguous failure ends the action. The app
+may still be processing the input when Android reports delivery. Require the
+specific result in the transition, such as an open inspector or a sustained
+ownship offset with CTR engaged. For scrolling, observe the scroll owner's
+position and wait for motion to finish.
+
+Use the semantic driver for touch input in qualification journeys. The
+source audit checks journey modules and helpers for shell gestures. The ADB
+transport checks dynamically constructed commands too. Android setup and key
+events continue to use ADB.
 
 The immutable app manifest names the semantic-driver protocol. Bundle creation
 opens the driver APK and verifies that its DEX implements that protocol; runtime
 startup repeats the handshake before any journey. Artifact skew therefore fails
 at build/download validation rather than becoming a mysterious missing action.
 
-Chooser interactions are two transitions, not one opaque driver operation: the
-launcher must expose the requested enabled option, then one selection action
-must produce the feature-specific result. This prevents a platform driver from
-hiding two clicks, a tray race, or a retry inside a convenience method.
+### Choosing options and verifying results
+
+Chooser interactions use two transitions. The launcher must expose the
+requested enabled option. One selection action must then produce the
+feature-specific result. This keeps both clicks and their outcomes visible.
 
 Web control actions verify that the rendered element is unobstructed and invoke
 its ordinary DOM activation in the same browser task. This preserves the real

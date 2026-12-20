@@ -50,7 +50,7 @@ public final class SemanticDriverService extends AccessibilityService {
     private static final String LOG_TAG = "AerobagSemanticDriver";
     private static final String TARGET_PACKAGE = "org.aerobag.app";
     private static final int DRIVER_PORT = 19_191;
-    private static final String DRIVER_PROTOCOL = "aerobag-semantic-driver/34";
+    private static final String DRIVER_PROTOCOL = "aerobag-semantic-driver/35";
     private static final long PROVIDER_QUERY_TIMEOUT_MS = 500;
     private static final long SLOW_PROVIDER_QUERY_MS = 100;
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -371,49 +371,68 @@ public final class SemanticDriverService extends AccessibilityService {
     }
 
     private void handleTap(Socket socket, String path) throws IOException {
-        Map<String, String> query = queryOf(path);
-        String tag = query.getOrDefault("tag", "");
-        String semanticPath = query.getOrDefault("path", "");
-        Rect bounds = parseBounds(query.getOrDefault("bounds", ""));
-        Rect renderedBounds = !tag.isEmpty() && !semanticPath.isEmpty() &&
-            bounds != null && !bounds.isEmpty()
-                ? renderedTapBounds(tag, bounds, semanticPath)
-                : null;
-        if (renderedBounds == null) {
-            respond(
-                socket.getOutputStream(),
-                "text/plain; charset=utf-8",
-                "physical tap target rejected\n",
-                409
-            );
-            return;
-        }
-        if (!dispatchTapGesture(renderedBounds)) {
-            respond(
-                socket.getOutputStream(),
-                "text/plain; charset=utf-8",
-                "physical tap gesture rejected\n",
-                409
-            );
-            return;
-        }
-        respondAction(socket, true, "physical tap gesture rejected\n");
+        respondAction(socket, tapRenderedNode(queryOf(path)), "physical tap target rejected\n");
     }
 
-    private boolean dispatchTapGesture(Rect bounds) {
-        return dispatchTapGesture(bounds.exactCenterX(), bounds.exactCenterY());
+    private static final String MAP_SURFACE = "parity:map-surface";
+
+    private boolean tapRenderedNode(Map<String, String> query) {
+        String tag = query.getOrDefault("tag", "");
+        String evidence = query.getOrDefault("path", "");
+        Rect bounds = parseBounds(query.getOrDefault("bounds", ""));
+        if (tag.isEmpty() || evidence.isEmpty() || bounds == null || bounds.isEmpty()) return false;
+        if (MAP_SURFACE.equals(tag)) {
+            float x = Float.parseFloat(query.getOrDefault("x", "NaN"));
+            float y = Float.parseFloat(query.getOrDefault("y", "NaN"));
+            if (!containsPoint(bounds, x, y) || !containsPoint(physicalDisplayBounds(), x, y) ||
+                !renderedMapPointMatches(bounds, evidence, x, y)) return false;
+            return dispatchTapGesture(x, y);
+        }
+        if (query.containsKey("x") || query.containsKey("y")) return false;
+        Rect rendered = renderedTapBounds(tag, bounds, evidence);
+        return rendered != null && dispatchTapGesture(rendered.exactCenterX(), rendered.exactCenterY());
+    }
+
+    private static boolean containsPoint(Rect rect, float x, float y) {
+        return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+    }
+
+    // A control can appear over the chosen point without revising the map.
+    // Revalidate the surface and all possible blockers in one provider read.
+    private boolean renderedMapPointMatches(Rect bounds, String evidence, float x, float y) {
+        boolean matched = false;
+        for (ProviderSnapshot snapshot : providerSnapshots("resource_id_prefix", "").snapshots) {
+            if (MAP_SURFACE.equals(snapshot.resourceId)) {
+                // Check focus and identity, but reachability is at (x,y), not the center.
+                matched = providerTargetMatches(providerProjection(snapshot, false, false, false),
+                    bounds, evidence, false, false);
+            } else if (snapshot.bounds != null) {
+                Rect obstacle = parseBounds(snapshot.bounds);
+                // As in chooseUnobscuredMapPoint, exclude large background containers.
+                if (obstacle != null && containsPoint(obstacle, x, y) &&
+                    2L * obstacle.width() * obstacle.height() < (long) bounds.width() * bounds.height()) {
+                    return false;
+                }
+            }
+        }
+        return matched;
     }
 
     private boolean dispatchTapGesture(float x, float y) {
         Path path = new Path();
         path.moveTo(x, y);
+        return dispatchTimedGesture(path, 80, "tap", "x=" + x + " y=" + y);
+    }
+
+    // Submit the entire stroke before waiting. With synchronous shell input,
+    // a slow DOWN can consume a swipe's move loop or stretch a tap into a hold.
+    private boolean dispatchTimedGesture(Path path, long durationMs, String kind, String target) {
         GestureDescription gesture = new GestureDescription.Builder()
-            .addStroke(new GestureDescription.StrokeDescription(path, 0, 80))
-            .build();
+            .addStroke(new GestureDescription.StrokeDescription(path, 0, durationMs)).build();
         GestureDelivery delivery = new GestureDelivery();
-        Log.i(LOG_TAG, "physical tap requested x=" + x + " y=" + y);
+        Log.i(LOG_TAG, "physical " + kind + " requested " + target);
         delivery.await(dispatchGesture(gesture, delivery, new android.os.Handler(android.os.Looper.getMainLooper())));
-        Log.i(LOG_TAG, "physical tap delivered x=" + x + " y=" + y);
+        Log.i(LOG_TAG, "physical " + kind + " delivered " + target);
         return true;
     }
 
@@ -449,24 +468,17 @@ public final class SemanticDriverService extends AccessibilityService {
 
     private boolean dragRenderedSurface(String tag, Rect bounds, String evidence,
         float startX, float startY, float endX, float endY) {
-        if (bounds == null || bounds.isEmpty() || !Float.isFinite(startX) || !Float.isFinite(startY) ||
-            !Float.isFinite(endX) || !Float.isFinite(endY) ||
-            !bounds.contains((int) startX, (int) startY) || !bounds.contains((int) endX, (int) endY) ||
-            !physicalDisplayBounds().contains((int) startX, (int) startY) ||
-            !physicalDisplayBounds().contains((int) endX, (int) endY) ||
-            renderedTapBounds(tag, bounds, evidence) == null) return false;
+        Rect display = physicalDisplayBounds();
+        if (bounds == null || (startX == endX && startY == endY) ||
+            !containsPoint(bounds, startX, startY) || !containsPoint(bounds, endX, endY) ||
+            !containsPoint(display, startX, startY) || !containsPoint(display, endX, endY)) return false;
+        if (MAP_SURFACE.equals(tag)) {
+            if (!renderedMapPointMatches(bounds, evidence, startX, startY)) return false;
+        } else if (renderedTapBounds(tag, bounds, evidence) == null) return false;
         Path path = new Path();
-        path.moveTo(startX, startY); path.lineTo(endX, endY);
-        // Queue the whole gesture before waiting. A shell swipe measures its
-        // duration across synchronous DOWN delivery, so a slow frame can consume
-        // the entire move loop and turn it into DOWN followed immediately by UP.
-        GestureDescription gesture = new GestureDescription.Builder()
-            .addStroke(new GestureDescription.StrokeDescription(path, 0, 650)).build();
-        GestureDelivery delivery = new GestureDelivery();
-        Log.i(LOG_TAG, "physical drag requested tag=" + tag);
-        delivery.await(dispatchGesture(gesture, delivery, new android.os.Handler(android.os.Looper.getMainLooper())));
-        Log.i(LOG_TAG, "physical drag delivered tag=" + tag);
-        return true;
+        path.moveTo(startX, startY);
+        path.lineTo(endX, endY);
+        return dispatchTimedGesture(path, 650, "drag", "tag=" + tag);
     }
 
     private void handleScroll(Socket socket, String path) throws IOException {
@@ -1055,6 +1067,16 @@ public final class SemanticDriverService extends AccessibilityService {
         boolean requireSetText
     ) {
         ProviderProjection projection = providerProjection(tag, true);
+        return providerTargetMatches(projection, expectedBounds, semanticPath, requireFocused, requireSetText);
+    }
+
+    private static boolean providerTargetMatches(
+        ProviderProjection projection,
+        Rect expectedBounds,
+        String semanticPath,
+        boolean requireFocused,
+        boolean requireSetText
+    ) {
         if (projection.values.length() != 1) return false;
         try {
             JSONObject value = projection.values.getJSONObject(0);

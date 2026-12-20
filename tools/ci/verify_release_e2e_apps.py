@@ -16,7 +16,7 @@ import sys
 import zipfile
 
 
-SEMANTIC_DRIVER_PROTOCOL = "aerobag-semantic-driver/34"
+SEMANTIC_DRIVER_PROTOCOL = "aerobag-semantic-driver/35"
 
 
 class VerificationError(RuntimeError):

@@ -5,6 +5,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isShellTouch, SHELL_TOUCH_ERROR } from "./android-shell-input.mjs";
 import {
   requireWebDependency,
   webWorkspaceDirectory,
@@ -21,6 +22,8 @@ export const AUDITED_JOURNEY_FILES = Object.freeze([
   "tools/e2e/first-use-startup.mjs",
   "tools/e2e/live-feed-cutover-journey.mjs",
   "tools/e2e/plate-gestures.mjs",
+  "tools/e2e/android-map-gestures.mjs",
+  "tools/e2e/android-shell-input.mjs",
   "tools/e2e/scroll-search.mjs",
   "tools/e2e/cloud-journey-peer.mjs",
   "tools/e2e/cloud-client-update.mjs",
@@ -34,6 +37,7 @@ export const AUDITED_JOURNEY_FILES = Object.freeze([
 ]);
 
 const MUTATING_DRIVER_METHODS = new Set([
+  "activateMapInspection",
   "back",
   "click",
   "drag",
@@ -44,6 +48,7 @@ const MUTATING_DRIVER_METHODS = new Set([
   "openPage",
   "openChooser",
   "performAction",
+  "performRepeatedAction",
   "reload",
   "revealElement",
   "revealProjectionMatching",
@@ -59,12 +64,18 @@ const MUTATING_DRIVER_METHODS = new Set([
 const MUTATING_FUNCTIONS = new Set([
   "openInteractiveControl",
   "gesturePlate",
+  "dragFollowingMap",
+  "inspectTerrainSpot",
   "liveFeedProviderCutover",
   "editSemanticText",
   "navigateSemanticPage",
   "inspectSemanticMap",
   "linkCloudJourneyPeer",
   "activateAndroidNode",
+  "clickAndroidSemanticNode",
+  "dragAndroidSemanticNode",
+  "scrollAndroidSemanticNode",
+  "tapRetainedAndroidTarget",
   "launchFreshAndroidApp",
   "nativeTransition",
   "pressKey",
@@ -72,7 +83,6 @@ const MUTATING_FUNCTIONS = new Set([
   "scrollUntilTag",
   "scrollUntilTagPrefix",
   "setAndroidRotation",
-  "swipe",
   "tapFirstPresentTag",
   "tapNode",
   "tapTag",
@@ -92,8 +102,10 @@ const READ_ONLY_DRIVER_METHODS = new Set([
   "readAction",
   "readCurrentPage",
   "readElement",
+  "readMapGestureTarget",
   "readNavigationAction",
   "readProjection",
+  "readRepeatedAction",
   "readOption",
   "readSessionRevision",
 ]);
@@ -105,6 +117,7 @@ const RAW_DRIVER_METHODS = new Set([
   "hover",
   "injectRasterLoadFault",
   "performAction",
+  "performRepeatedAction",
   "openChooser",
   "selectOption",
   "submit",
@@ -136,6 +149,29 @@ function containsRawAndroidInput(node) {
     args.elements.some((element) =>
       ts.isStringLiteral(element) && element.text === "input"),
   );
+}
+
+// Inspect command construction, independent of the function used to run it.
+// Dynamic values such as coordinates and display IDs stand in for one word.
+function commandPart(node) {
+  if (ts.isStringLiteralLike(node)) return node.text;
+  if (ts.isTemplateExpression(node)) {
+    return node.head.text + node.templateSpans.map(span => "arg" + span.literal.text).join("");
+  }
+  return "arg";
+}
+
+function auditShellTouches(source) {
+  const violations = [];
+  visit(source, node => {
+    let command;
+    if (ts.isArrayLiteralExpression(node)) command = node.elements.map(commandPart).join(" ");
+    else if ((ts.isStringLiteralLike(node) || ts.isTemplateExpression(node)) &&
+      !ts.isArrayLiteralExpression(node.parent)) command = commandPart(node);
+    else return;
+    if (isShellTouch(command)) violations.push({ ...sourceLocation(source, node), message: SHELL_TOUCH_ERROR });
+  });
+  return violations;
 }
 
 function calledMethod(node) {
@@ -236,10 +272,11 @@ function reportNativeActionEvidence(source, violations, callback) {
   }
   visit(callback.body, (child) => {
     const called = calledFunction(child);
-    if (called === "tapTag" || called === "waitForNode") {
+    const method = calledMethod(child);
+    if (called === "tapTag" || called === "waitForNode" || method === "readMapGestureTarget") {
       violations.push({
         ...sourceLocation(source, child),
-        message: `nativeTransition action must not rediscover UI state through ${called}`,
+        message: `nativeTransition action must not rediscover UI state through ${called ?? method}`,
       });
     }
     if (called !== "tapNode" && called !== "activateAndroidNode") return;
@@ -293,7 +330,7 @@ export function auditJourneyStructure(text, filename = "release-journey-implemen
     }
   }
 
-  const violations = [];
+  const violations = auditShellTouches(source);
   function reportMutations(callback, label) {
     if (callback && ts.isIdentifier(callback)) callback = functions.get(callback.text);
     if (!callback || (
@@ -511,15 +548,13 @@ export function journeyCallInventory(text, filename) {
   return calls;
 }
 
-export function discoverJourneyConsumers(repoRoot) {
+function journeySourceFiles(repoRoot) {
   const files = [];
   function scan(directory) {
     for (const entry of readdirSync(resolve(repoRoot, directory), { withFileTypes: true })) {
       const path = `${directory}/${entry.name}`;
       if (entry.isDirectory()) scan(path);
-      else if (entry.name.endsWith(".mjs") && !entry.name.endsWith(".test.mjs") && !RUNTIME_OWNERS.has(path)) {
-        if (journeyCallInventory(readFileSync(resolve(repoRoot, path), "utf8"), path).length) files.push(path);
-      }
+      else if (entry.name.endsWith(".mjs") && !entry.name.endsWith(".test.mjs")) files.push(path);
     }
   }
   scan("tools/e2e");
@@ -527,11 +562,22 @@ export function discoverJourneyConsumers(repoRoot) {
   return files.sort();
 }
 
+export function discoverJourneyConsumers(repoRoot, files = journeySourceFiles(repoRoot)) {
+  return files.filter(path => !RUNTIME_OWNERS.has(path) &&
+    journeyCallInventory(readFileSync(resolve(repoRoot, path), "utf8"), path).length);
+}
+
 export function auditQualificationJourneys(repoRoot) {
-  const missing = discoverJourneyConsumers(repoRoot).filter(path => !AUDITED_JOURNEY_FILES.includes(path));
+  const helpers = journeySourceFiles(repoRoot).filter(path => !AUDITED_JOURNEY_FILES.includes(path));
+  const missing = discoverJourneyConsumers(repoRoot, helpers);
   return [
     ...missing.map(filename => ({ filename, line: 1, column: 1,
       message: "journey consumer is missing from AUDITED_JOURNEY_FILES" })),
+    ...helpers.flatMap(filename => {
+      const text = readFileSync(resolve(repoRoot, filename), "utf8");
+      const source = ts.createSourceFile(filename, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+      return auditShellTouches(source).map(violation => ({ ...violation, filename }));
+    }),
     ...AUDITED_JOURNEY_FILES.flatMap(relativePath => {
       const filename = resolve(repoRoot, relativePath);
       return auditJourneyStructure(readFileSync(filename, "utf8"), filename)

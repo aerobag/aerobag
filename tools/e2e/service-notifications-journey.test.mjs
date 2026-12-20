@@ -3,25 +3,33 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { fixtureServer, liveFeedStream } from "./fixture-test-server.mjs";
 import { releaseJourneyImplementation } from "./release-journey-implementations.mjs";
 import { journeyById, RELEASE_JOURNEYS } from "./release-journey-registry.mjs";
+import { createJourneyRuntime } from "./release-journey-runtime.mjs";
 import { SERVICE_BULLETIN_PATH } from "./service-notifications-fixture.mjs";
 import {
   androidActionCandidates, androidElementMayRequireVerticalScroll, androidElementSemanticTag,
   androidPageTag, androidProjectionMayRequireVerticalScan,
   WebSemanticJourneyDriver,
 } from "./semantic-journey-driver.mjs";
-import { observeUntil, observeValueUntilStable } from "./transition-contract.mjs";
+import { observeUntil } from "./transition-contract.mjs";
 
 const journeyId = "shared.service-notifications";
 const aggregateTag = "data-status-box-service:unread";
 const inboxTag = "data-status-action-service:unread-service:inbox";
 
+test("reading service notices leaves a deterministic unrelated map warning", () => {
+  assert.equal(journeyById(journeyId).live_feed_profile, "mixed");
+});
+
 // The real journey talks to the real HTTP/SSE fixture. Only the rendered UI is
 // modeled here; these rejection tests are not evidence of a real platform run.
-function modelRuntime(t, platform, fixtureOrigin, defect = null, { unrelatedStatus = true } = {}) {
+function modelRuntime(t, platform, fixtureOrigin, defect = null) {
   let document, stream, page = "map", panel = false, expanded = false, bodyId = null;
   let revealedBody = null, statusEntries = 0;
   const read = new Set(), checks = [], actions = [], pages = [], dismissals = [];
@@ -30,8 +38,7 @@ function modelRuntime(t, platform, fixtureOrigin, defect = null, { unrelatedStat
   const noticeTag = (notice) => `parity:service:notice:${receipt(notice)}`;
   const bodyTag = (notice) => `parity:service:body:${receipt(notice)}`;
   const unread = () => document.notices.filter((notice) => !notice.resolved && !read.has(notice.id));
-  const hasStatus = () => unrelatedStatus || unread().length > 0 ||
-    ["retained-aggregate", "offscreen-aggregate", "offscreen-launcher"].includes(defect);
+  const hasStatus = () => defect !== "lost-launcher" || unread().length > 0;
   const rowAvailable = (notice) => page === "data_status" && (expanded || defect === "folded-content-leak") &&
     !(defect === "lost-history" && statusEntries > 1 && read.has(notice.id)) &&
     !(defect === "lost-archive" && notice.resolved);
@@ -59,6 +66,29 @@ function modelRuntime(t, platform, fixtureOrigin, defect = null, { unrelatedStat
     page: { async send() { assert.fail("web popup must close through its exposed scrim, not keyboard fallback"); } },
   });
   const driver = {
+    platform,
+    async readAction(id) {
+      const target = await this.readElement(id);
+      return target?.enabled && target.actionable !== false ? target : null;
+    },
+    async performAction(id) {
+      actions.push(id);
+      if (id === "data-status-launcher") panel = !panel;
+      else if (id === inboxTag) {
+        await runtime.openPage(defect === "separate-page" ? "service_notifications" : "data_status");
+        if (defect === "stuck-popup") panel = true;
+        if (defect === "read-on-entry") document.notices.forEach((notice) => read.add(notice.id));
+      } else if (id === "parity:service:toggle") {
+        if (defect !== "broken-expand") expanded = !expanded;
+      } else {
+        const notice = document.notices.find((notice) => noticeTag(notice) === id);
+        assert.ok(notice, `unexpected action ${id}`);
+        bodyId = bodyId === notice.id ? null : notice.id;
+        revealedBody = null;
+        if (defect !== "not-marked-read") read.add(notice.id);
+        if (defect === "read-all-on-open") document.notices.forEach((notice) => read.add(notice.id));
+      }
+    },
     async readElement(id, ...options) {
       assert.equal(options.length, 0, "journeys cannot select an observation backend");
       if (id === `page:${page}`) return element(id);
@@ -112,7 +142,11 @@ function modelRuntime(t, platform, fixtureOrigin, defect = null, { unrelatedStat
     async scanProjection(prefix) {
       assert.equal(prefix, "data-status-box-");
       scans.push(prefix);
-      const boxes = unrelatedStatus ? [element("data-status-box-live-feed:connection")] : [];
+      if (defect === "empty-scan") return [];
+      const prefixTag = platform === "android" ? "parity:" : "";
+      const boxes = [element(`${prefixTag}data-status-box-live_feed:tfrs_unavailable`)];
+      if (defect === "wrong-warning") boxes[0] = element("data-status-box-terrain:warning_unavailable");
+      if (defect === "cleared-during-scan") panel = false;
       if (defect === "offscreen-aggregate") boxes.push(element(aggregateTag));
       return boxes;
     },
@@ -126,9 +160,13 @@ function modelRuntime(t, platform, fixtureOrigin, defect = null, { unrelatedStat
       return path;
     },
   };
-  const runtime = {
-    platform, fixtureOrigin, driver, checks, actions, pages, dismissals, captures, scans,
-    artifactDir: `/model/${platform}`,
+  const artifactDir = mkdtempSync(join(tmpdir(), "aerobag-service-notices-"));
+  t.after(() => rmSync(artifactDir, { recursive: true, force: true }));
+  const runtime = createJourneyRuntime({ journey: journeyById(journeyId), platform, fixtureOrigin, driver, artifactDir });
+  const transition = runtime.transition;
+  let clock = 0;
+  Object.assign(runtime, {
+    checks, actions, pages, dismissals, captures, scans,
     async reset() {
       stream?.close();
       read.clear(); bodyId = null; revealedBody = null; statusEntries = 0;
@@ -165,43 +203,15 @@ function modelRuntime(t, platform, fixtureOrigin, defect = null, { unrelatedStat
         return probe();
       }, { timeoutMs, intervalMs: 5 })).value;
     },
-    async stable(description, probe) {
-      return (await observeValueUntilStable(description, async () => {
-        await sync();
-        return probe();
-      }, { timeoutMs: 200, intervalMs: 5 })).value;
-    },
     async transition(description, contract) {
-      const ready = await contract.ready();
-      assert.ok(ready, `${description} is not ready`);
-      assert.ok(!await contract.complete(), `${description} completed before its action`);
-      await contract.act(ready);
-      return this.eventually(description, contract.complete);
-    },
-    async action(description, id, contract) {
-      const ready = await driver.readElement(id);
-      assert.ok(ready?.enabled && ready.actionable !== false, `action ${id} is not visibly ready`);
-      assert.ok(!await contract.complete(), `${description} completed before its action`);
-      actions.push(id);
-      if (id === "data-status-launcher") panel = !panel;
-      else if (id === inboxTag) {
-        await this.openPage(defect === "separate-page" ? "service_notifications" : "data_status");
-        if (defect === "stuck-popup") panel = true;
-        if (defect === "read-on-entry") document.notices.forEach((notice) => read.add(notice.id));
-      } else if (id === "parity:service:toggle") {
-        if (defect !== "broken-expand") expanded = !expanded;
-      } else {
-        const notice = document.notices.find((notice) => noticeTag(notice) === id);
-        assert.ok(notice, `unexpected action ${id}`);
-        bodyId = bodyId === notice.id ? null : notice.id;
-        revealedBody = null;
-        if (defect !== "not-marked-read") read.add(notice.id);
-        if (defect === "read-all-on-open") document.notices.forEach((notice) => read.add(notice.id));
-      }
-      return this.eventually(description, contract.complete);
+      return transition(description, {
+        ...contract,
+        scheduler: { now: () => clock, setTimeout, clearTimeout },
+        waitForObservation: async () => { clock += 50; },
+      });
     },
     check(id, pass) { assert.ok(pass, `${id} failed`); checks.push(id); },
-  };
+  });
   return runtime;
 }
 
@@ -225,24 +235,17 @@ for (const platform of ["web", "android"]) {
     const health = await fetch(`${origin}/__health`).then((response) => response.json());
     assert.equal(health.service_notifications.publication, "empty");
   });
-  test(`service journey observes the entire launcher disappearing with no unrelated faults on ${platform}`, { timeout: 5_000 }, async (t) => {
-    const { origin } = await fixtureServer(t);
-    const runtime = modelRuntime(t, platform, origin, null, { unrelatedStatus: false });
-    await releaseJourneyImplementation(journeyId)(runtime);
-    assert.deepEqual(runtime.checks, journeyById(journeyId).assertions);
-    assert.equal(runtime.actions.filter((id) => id === "data-status-launcher").length, 1);
-    assert.deepEqual(runtime.scans, []);
-    assert.deepEqual(runtime.dismissals, []);
-    assert.deepEqual(runtime.captures.map(({ unread }) => unread), [3, 0]);
-  });
   for (const [defect, expected] of [
-    ["offscreen-launcher", /data-status-launcher is not visibly ready/],
-    ["orphan-popup", /service.read-hides-aggregate failed/],
+    ["lost-launcher", /status panel ready/],
+    ["offscreen-launcher", /status panel ready/],
+    ["orphan-popup", platform === "web" ? /status panel ready/ : /status panel completion was already satisfied/],
+    ["wrong-warning", /service.read-hides-aggregate failed/],
+    ["cleared-during-scan", /scan status panel after reading notices completed/],
     ["offscreen-aggregate", /service.read-hides-aggregate failed/],
   ]) {
-    test(`healthy service journey rejects ${defect} on ${platform}`, { timeout: 5_000 }, async (t) => {
+    test(`service journey rejects ${defect} on ${platform}`, { timeout: 5_000 }, async (t) => {
       const { origin } = await fixtureServer(t);
-      const runtime = modelRuntime(t, platform, origin, defect, { unrelatedStatus: false });
+      const runtime = modelRuntime(t, platform, origin, defect);
       await assert.rejects(releaseJourneyImplementation(journeyId)(runtime), expected);
       assert.ok(!runtime.checks.includes("service.read-hides-aggregate"));
     });
@@ -272,7 +275,7 @@ for (const [defect, expected] of [
   ["read-all-on-open", /opening one notice marked other notices read/],
   ["not-marked-read", /read notices remove only the service aggregate/],
   ["retained-aggregate", /read notices remove only the service aggregate/],
-  ["offscreen-aggregate", /service.read-hides-aggregate failed/],
+  ["empty-scan", /service.read-hides-aggregate failed/],
   ["unfolded-reentry", /Status reentry folds read history/],
   ["folded-content-leak", /service.reentry-folded failed/],
   ["broken-expand", /explicitly expand notification history/],

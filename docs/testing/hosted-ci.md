@@ -84,6 +84,27 @@ this compact history before the original diagnostics expire. If history is
 unavailable, the score starts fresh. Change the artifact name and schema when
 changing the rule so different experiments stay separate.
 
+## Service notices and transient warnings (December 20)
+
+In [run #393](https://github.com/aerobag/aerobag/actions/runs/50691741072/job/156424778568)
+the Android status panel opened after the last notice was read. Scanning
+the rows took 115 ms. The completion check then spent 6,040 ms looking for
+the panel, and the failure screenshot showed neither panel nor launcher.
+When the last warning clears, the app removes both. The trace cannot tell
+which warning cleared. In [run #391](https://github.com/aerobag/aerobag/actions/runs/50686539197/job/156409231326)
+and a local run of the same check, the launcher was already gone and the
+test skipped the scan. The preceding 19 measured medians for that panel
+were all below the 3,000 ms target. A timing warning would not have
+anticipated this failure.
+
+`shared.service-notifications` now uses the existing `mixed` feed profile.
+Its stale TFR warning must remain after the user reads the notices. Both
+platforms must reopen the panel, scan all rows, find that warning, verify
+the unread aggregate is absent and dismiss the panel. Both real journeys
+passed. The model tests use the production transition runner and reject a
+lost launcher, a different warning, an offscreen aggregate, an empty scan
+and a panel that vanishes during the scan.
+
 ## Android gesture delivery (December 20)
 
 The [December 16 airport scroll](#airport-info-drag-delivery-december-16)

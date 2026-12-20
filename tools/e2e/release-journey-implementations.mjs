@@ -627,43 +627,36 @@ async function serviceNotifications(runtime) {
     runtime.check("service.notice-bodies", identities.size === unread.length);
 
     await runtime.openPage("map");
-    const statusPresence = await runtime.stable("map status launcher after reading notices", async () => {
-      if (!await runtime.driver.readElement("page:map")) return null;
-      const launcher = await runtime.driver.readElement("data-status-launcher");
-      const projected = await runtime.driver.readProjection("data-status-launcher");
+    // The mixed fixture keeps a stale TFR warning throughout this check.
+    // Transient startup warnings can clear even while the popup is open.
+    await openStatusBadge(runtime);
+    await runtime.eventually("read notices remove only the service aggregate", async () => {
       const panel = await runtime.driver.readElement("data-status-panel");
-      return { launcher_present: Boolean(launcher) || projected.length > 0, panel_present: Boolean(panel) };
+      const aggregate = await runtime.driver.readElement(SERVICE_AGGREGATE);
+      const action = await runtime.driver.readElement(SERVICE_INBOX_ACTION);
+      return panel && !aggregate && !action ? panel : null;
     });
-    if (!statusPresence.launcher_present) {
-      // With healthy GPS/data, reading the final notice removes the whole dock.
-      // A projected but offscreen launcher must take the actionable path below.
-      runtime.check("service.read-hides-aggregate", !statusPresence.panel_present, JSON.stringify(statusPresence));
-    } else {
-      await openStatusBadge(runtime);
-      const cleared = await runtime.eventually("read notices remove only the service aggregate", async () => {
-        const panel = await runtime.driver.readElement("data-status-panel");
-        const aggregate = await runtime.driver.readElement(SERVICE_AGGREGATE);
-        const action = await runtime.driver.readElement(SERVICE_INBOX_ACTION);
-        return panel && !aggregate && !action ? panel : null;
-      });
-      // Android's panel is virtualized. Absence in its first viewport is not
-      // evidence of removal: scan every rendered status row through physical scroll.
-      let boxes;
-      await runtime.transition("scan status panel after reading notices", {
-        ready: () => runtime.driver.readElement("data-status-panel"),
-        act: async () => { boxes = await runtime.driver.scanProjection("data-status-box-"); },
-        complete: async () => boxes?.length ? runtime.driver.readElement("data-status-panel") : null,
-      });
-      runtime.check("service.read-hides-aggregate", Boolean(cleared) && boxes.length > 0 &&
-        !boxes.some((box) => projectionId(box).replace(/^parity:/, "") === SERVICE_AGGREGATE), JSON.stringify(boxes));
-      // Web Back clicks an exposed scrim point; Android Back dismisses its popup.
-      // The launcher behind the modal scrim is not an available closing control.
-      await runtime.transition("dismiss status popup", {
-        ready: () => runtime.driver.readElement("data-status-panel"),
-        act: () => runtime.driver.back(),
-        complete: async () => !await runtime.driver.readElement("data-status-panel"),
-      });
-    }
+    // Android virtualizes status rows. Scan the entire list so an offscreen
+    // service aggregate cannot pass, and require the unrelated warning to stay.
+    let boxes;
+    const { ids } = await runtime.transition("scan status panel after reading notices", {
+      ready: () => runtime.driver.readElement("data-status-panel"),
+      act: async () => { boxes = await runtime.driver.scanProjection("data-status-box-"); },
+      complete: async () => ({
+        panel: Boolean(await runtime.driver.readElement("data-status-panel")),
+        ids: boxes?.map((box) => projectionId(box).replace(/^parity:/, "")) ?? null,
+      }),
+      completionSatisfied: (state) => state.panel && state.ids !== null,
+    });
+    runtime.check("service.read-hides-aggregate",
+      ids.includes("data-status-box-live_feed:tfrs_unavailable") && !ids.includes(SERVICE_AGGREGATE),
+      JSON.stringify(boxes));
+    // Web Back clicks an exposed scrim point. Android Back dismisses its popup.
+    await runtime.transition("dismiss status popup", {
+      ready: () => runtime.driver.readElement("data-status-panel"),
+      act: () => runtime.driver.back(),
+      complete: async () => !await runtime.driver.readElement("data-status-panel"),
+    });
 
     await runtime.openPage("data_status");
     await runtime.revealElement("parity:service:toggle");

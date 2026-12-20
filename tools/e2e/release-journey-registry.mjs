@@ -112,7 +112,7 @@ export const RELEASE_JOURNEYS = Object.freeze([
   journey("shared.service-notifications", "p0", shared, [
     "service.live-feed-arrival", "service.status-entry", "service.notice-bodies",
     "service.read-hides-aggregate", "service.reentry-folded", "service.expand-history",
-  ]),
+  ], { live_feed_profile: "mixed" }),
   journey("shared.replay-track-up", "p1", shared, [
     "replay.load", "replay.play-pause", "replay.rate", "replay.seek",
     "replay.ownship", "replay.rotation", "replay.track-gap",

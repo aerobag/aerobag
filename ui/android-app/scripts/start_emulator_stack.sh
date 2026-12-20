@@ -182,10 +182,12 @@ else
   ensure_avd_instance
   ensure_avd_hardware_keyboard
   rm -f "$EMULATOR_PID_FILE"
+  # Select direct GLES. Emulator 37.3.10's "software" routes GLES through
+  # ANGLE and Vulkan, stalling multi-window draws on CPU-limited runners.
   emulator_args=(
     "@$AVD_INSTANCE_NAME"
     -ports "$EMULATOR_CONSOLE_PORT,$EMULATOR_ADB_PORT"
-    -gpu software
+    -gpu swiftshader
     -no-audio
     -no-snapshot-save
   )

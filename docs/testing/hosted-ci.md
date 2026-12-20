@@ -33,6 +33,40 @@ when a newer push canceled its predecessor. Do not call a repeated application
 timeout an infrastructure flake without examining its retained action/rendering
 evidence. This does not add a second full qualification wait before staging.
 
+## Android popup rendering (December 20)
+
+[Run 50642739642](https://github.com/aerobag/aerobag/actions/runs/50642739642/job/156270269834)
+tested client and server `bd1808b7`. Android `shared.receiver-replay` timed
+out opening Layers to restore traffic. The app handled DOWN and UP. All 21
+observations missed the actionable option within the six-second budget. The
+first dump in `failure.png.threads.txt` caught the UI thread waiting in
+`syncAndDrawFrame` and RenderThread waiting in `eglMakeCurrent` on the
+emulator pipe. The popup missed Android's surface synchronization deadline
+and appeared in the later screenshot. The [December 12 failure](https://github.com/aerobag/aerobag/actions/runs/48920002240/job/150461002797)
+was the same menu while hiding traffic.
+
+Both runners used emulator 37.3.10 (16970787). Its `-gpu software` selected
+ANGLE over Vulkan SwiftShader. The shared launcher now requests direct GLES
+with `-gpu swiftshader`. Check the `Graphics Adapter` line in `emulator.log`
+when updating runtimes. Both paths mention SwiftShader, but only the former
+includes ANGLE.
+
+Five paired local runs used the archived APK, driver, baseline and fixture,
+API 34 AOSP ATD, two guest CPUs and the original 1080×2400 display. From the
+rewind to 2 seconds through reopening Layers, the emulator process had 22 ms
+of CPU time per 20 ms period across four host cores. The pairs alternated
+host CPU sets. All five original runs timed out with handled taps and
+RenderThread blocked on the emulator pipe. All five direct runs passed in
+3,258–4,496 ms for that interaction (median 3,937 ms). Applying the limit
+earlier when hiding traffic reproduced the December 12 timeout in two more
+pairs. Direct GLES passed both. A fresh launch through the changed script
+took 1,611 ms normally and 3,256 ms under the rewind limit. The three-second
+target was still missed under stress. The runner's exact CPU contention
+remains unknown. Full HWUI drawing, input, assertions and deadlines are
+unchanged. Google ATD's plate screenshot check and the Google APIs Chrome
+offline recovery test also passed with direct GLES. Local evidence is
+under `/tmp/aerobag-ci-50642739642`.
+
 ## Airport-Info Drag Delivery (December 16)
 
 Run [49885059096](https://github.com/aerobag/aerobag/actions/runs/49885059096)
@@ -129,7 +163,8 @@ CPUs allocated to the emulator. Direct SwiftShader and a bounded shader-worker
 pool were also investigated under constrained CPU allocation, without a causal
 reproduction establishing a native fix. Do not report this native failure as
 fixed merely because a subsequent run passes. No backend, deadline, assertion,
-or retry policy was changed.
+or retry policy was changed at that point. See the [December 20 comparison](#android-popup-rendering-december-20)
+for the subsequent reproduction and renderer change.
 
 Investigation also found that the shared runtime's `failure.png` capture ran
 before the suite's thread-first diagnostic collector. A screenshot can wait

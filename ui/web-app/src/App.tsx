@@ -2263,6 +2263,13 @@ const PageVisibilityContext = createContext(true);
 
 export const PageLayer = memo(
   function PageLayer(props: { active: boolean; children: ReactNode }) {
+    // Hidden pages still run layout effects. Mount on the first visit, then
+    // keep the page mounted across switches to preserve drafts and scroll.
+    const [visited, setVisited] = useState(props.active);
+    if (!visited) {
+      if (props.active) setVisited(true);
+      return null;
+    }
     return (
       <PageVisibilityContext.Provider value={props.active}>
         <div className={`pageLayer${props.active ? " isActive" : ""}`} aria-hidden={!props.active}>

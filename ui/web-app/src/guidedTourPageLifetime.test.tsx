@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Aerobag contributors
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { act, useEffect, useState } from "react";
+import { act, useEffect, useLayoutEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -61,7 +61,34 @@ function render(tour: UiGuidedTour | null, page: string, pending?: Promise<void>
 const menu = (name = "future") => document.querySelector(`[data-testid=${name}-menu]`);
 const click = (id: string) => act(async () => host.querySelector<HTMLButtonElement>(`[data-testid=${id}]`)!.click());
 
+it("defers unopened pages and their layout work, then retains the visited page", async () => {
+  const measure = vi.fn();
+  function Page({label}: {label: string}) {
+    useLayoutEffect(() => { measure(label); }, []);
+    return <input defaultValue={label} />;
+  }
+  const show = (active: boolean, label: string) => act(async () => root.render(
+    <PageLayer active={active}><Page label={label} /></PageLayer>,
+  ));
+  await show(false, "initial");
+  await show(false, "updated");
+  expect(measure).not.toHaveBeenCalled();
+  expect(host.querySelector("input")).toBeNull();
+
+  await show(true, "first visit");
+  expect(measure.mock.calls).toEqual([["first visit"]]);
+  const field = host.querySelector("input")!;
+  field.value = "draft";
+  await show(false, "away");
+  expect(field.isConnected).toBe(true);
+  await show(true, "back");
+  expect(host.querySelector("input")).toBe(field);
+  expect(field.value).toBe("draft");
+  expect(measure).toHaveBeenCalledTimes(1);
+});
+
 it.each(["home", "future"])("disposes every demo portal when closing to %s, including retained hidden pages", async page => {
+  await render(null, "another");
   await render(scene, "future");
   expect(menu()).not.toBeNull();
   expect(menu("another")).not.toBeNull();

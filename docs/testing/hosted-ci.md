@@ -206,6 +206,27 @@ made the old API 28/34 tests fail. After Gradle preparation, all 405 JVM tests
 passed with Gradle offline and the same rejecting repository, without another
 runtime repository request.
 
+## Chrome startup and unopened pages (December 20)
+
+The [first attempt on 39330c1c](https://github.com/aerobag/aerobag/actions/runs/50691741072/job/156423486042)
+timed out evaluating initial METAR readiness. Two consecutive renderer tasks
+took 854 and 2,330 ms against a 3,000 ms CDP deadline. In the second task,
+the unopened flight-plan page's `measureGroupBoxes` callback forced style
+calculation and layout of 1,147 objects. Layout alone took 1,567 ms of wall
+time and 47 ms of thread CPU. The [December 12 change](#startup-layout-and-native-rendering-stalls-december-12)
+had removed a different measurement during mount.
+
+On a four-core API 34 emulator the original hosted bundle showed the same
+callback but completed in time. A local build of the old page code reproduced
+the timeout with the trace ending inside that same 1,147-object layout.
+The comparison build used identical WebAssembly and build metadata.
+`PageLayer` now mounts a page on first visit and retains it on subsequent
+switches. The initial map no longer runs the flight-plan callback. The
+component test checks the first layout and retention of a draft across
+switches. All 34 web journeys and the Chrome-on-Android recovery journey
+passed locally with the original deadlines. Scheduling delays can still
+affect the remaining startup work.
+
 ## Startup Layout and Native Rendering Stalls (December 12)
 
 Scheduled run [48920002240](https://github.com/aerobag/aerobag/actions/runs/48920002240)

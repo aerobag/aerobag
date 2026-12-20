@@ -43,3 +43,8 @@ tempfile = "3.13"
 tzf-rs = { version = "1.3", default-features = false, features = ["bundled"] }
 ureq = { version = "3.3", default-features = false, features = ["rustls"] }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+# The daemon hashes its own executable before serving. Debug symbols make
+# that file large enough for unoptimized hashing to dominate the startup test.
+[profile.test.package.sha2]
+opt-level = 2

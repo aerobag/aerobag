@@ -1604,10 +1604,10 @@ test("viewport geometry identity excludes orientation but preserves pan changes"
   );
 });
 
-test("native Android journeys cannot bypass transition contracts with raw adb input", () => {
+test("native Android key events still require a transition action", () => {
   const source = `
     async function broken(serial) {
-      adb(serial, ["shell", "input", "tap", "10", "20"]);
+      adb(serial, ["shell", "input", "keyevent", "KEYCODE_BACK"]);
     }
   `;
   assert.deepEqual(
@@ -3522,7 +3522,7 @@ test("Android text focus uses the same verified timed gesture path as a user", (
   assert.match(harness, /semanticDriverActionRequest\(port, `\/tap\?\$\{query\}`\)/);
   assert.match(journeyDriver, /async focusText[\s\S]*focusAndroidSemanticNode\(/);
   assert.match(service, /case "\/tap"/);
-  assert.match(service, /handleTap[\s\S]*renderedTapBounds\(tag, bounds, semanticPath\)/);
+  assert.match(service, /handleTap[\s\S]*tapRenderedNode\(queryOf\(path\)\)[\s\S]*renderedTapBounds\(tag, bounds, evidence\)/);
   assert.match(service, /dispatchTapGesture[\s\S]*dispatchGesture/);
   assert.doesNotMatch(harness, /"shell", "input", "tap"/);
   assert.doesNotMatch(service, /case "\/focus"|focusRenderedNode|focusMatchingNode/);
@@ -4408,7 +4408,7 @@ test("Android semantic taps validate current controls before one timed input ges
     harness.indexOf("export function focusAndroidSemanticNode"),
   );
   assert.match(click, /new URLSearchParams\(\{\s*tag,\s*bounds: expectedBounds,\s*path: semanticPath/s);
-  assert.match(service, /renderedTapBounds\(tag, bounds, semanticPath\)/);
+  assert.match(service, /renderedTapBounds\(tag, bounds, evidence\)[\s\S]*dispatchTapGesture\(rendered\.exactCenterX\(\), rendered\.exactCenterY\(\)\)/);
   const providerTapStart = service.indexOf(
     "private Rect renderedTapBounds",
   );
@@ -4429,7 +4429,9 @@ test("Android semantic taps validate current controls before one timed input ges
   assert.match(click, /for \(let attempt = 0; attempt < 4; attempt \+= 1\)/);
   assert.match(click, /waitForAndroidSemanticEvent\(serial, 250\)/);
   assert.match(click, /if \(!refreshed\) continue/);
-  assert.match(service, /new GestureDescription\.StrokeDescription\(path, 0, 80\)/);
+  assert.match(service, /dispatchTimedGesture\(path, 80, "tap"/);
+  assert.match(service, /dispatchTimedGesture\(path, 650, "drag"/);
+  assert.match(service, /new GestureDescription\.StrokeDescription\(path, 0, durationMs\)/);
   assert.match(service, /dispatchGesture/);
   const delivery = service.slice(service.indexOf("private boolean dispatchTapGesture"), service.indexOf("private void handleDrag"));
   assert.match(delivery, /delivery\.await\(dispatchGesture/);
@@ -5056,7 +5058,7 @@ test("Android activates every tagged control through one exact semantic action p
   );
   assert.match(
     service,
-    /handleTap[\s\S]*bounds != null && !bounds\.isEmpty\(\)[\s\S]*renderedTapBounds\(tag, bounds, semanticPath\)/,
+    /tapRenderedNode[\s\S]*bounds == null \|\| bounds\.isEmpty\(\)\) return false;[\s\S]*renderedTapBounds\(tag, bounds, evidence\)/,
   );
   assert.match(
     driver,
@@ -5127,7 +5129,7 @@ test("Android semantic probes cannot create an accessibility traversal herd", ()
   );
   assert.match(service, /semanticRequestMonitor\.notifyAll\(\)/);
   assert.match(harness, /semanticDriverObservationUnavailable\(response\)/);
-  assert.match(harness, /\(response\.stdout \?\? ""\)\.includes\("semantic request busy"\)/);
+  assert.match(harness, /message === "semantic request busy" \|\| message === "projection provider busy"/);
   assert.match(service, /requiresSerializedAccessibility\(endpoint, path\)/);
   assert.match(
     service,
@@ -5180,6 +5182,8 @@ test("Android semantic actions retry only an explicit busy non-delivery", () => 
   assert.match(requests[1][1], /^\/await-idle\?/);
 
   for (const response of [
+    { status: 22, stdout: "driver exception", stderr: "curl: HTTP 503" },
+    { status: 22, stdout: "failure after semantic request busy", stderr: "curl: HTTP 500" },
     { status: 28, stdout: "", stderr: "Operation timed out" },
     { status: null, stdout: null, stderr: null, error: Object.assign(new Error("spawnSync curl ETIMEDOUT"), { code: "ETIMEDOUT" }) },
     { status: null, stdout: "semantic request busy", stderr: "HTTP 503", error: Object.assign(new Error("spawnSync curl ETIMEDOUT"), { code: "ETIMEDOUT" }) },
@@ -5190,7 +5194,7 @@ test("Android semantic actions retry only an explicit busy non-delivery", () => 
       return response;
     });
     assert.equal(timedOut, response);
-    assert.equal(timeoutRequests, 1, "an ambiguous action timeout must never replay the action");
+    assert.equal(timeoutRequests, 1, "an ambiguous action failure must never replay the action");
   }
 });
 
@@ -5287,10 +5291,10 @@ test("Android semantic driver rejects stale protocol artifacts before a journey"
     new URL("../ci/verify_release_e2e_apps.py", import.meta.url),
     "utf8",
   );
-  assert.match(harness, /aerobag-semantic-driver\/34/);
-  assert.match(service, /aerobag-semantic-driver\/34/);
-  assert.match(bundleBuilder, /aerobag-semantic-driver\/34/);
-  assert.match(bundleVerifier, /aerobag-semantic-driver\/34/);
+  assert.match(harness, /aerobag-semantic-driver\/35/);
+  assert.match(service, /aerobag-semantic-driver\/35/);
+  assert.match(bundleBuilder, /aerobag-semantic-driver\/35/);
+  assert.match(bundleVerifier, /aerobag-semantic-driver\/35/);
   assert.match(harness, /semantic driver protocol mismatch/);
 });
 
@@ -5367,19 +5371,18 @@ test("Android layer regression uses the shared typed popup-control contract", ()
   assert.doesNotMatch(layerHelpers + layerJourney, /queryAndroidSemanticNodes|dumpAndroid\(/);
 });
 
-test("Android CTR gestures use rendered geometry, not viewport-local follow coordinates", () => {
+test("both Android map pans delegate geometry and physical delivery to the same driver", () => {
   const suite = readFileSync(new URL("./run-android-e2e-suite.mjs", import.meta.url), "utf8");
-  const dragJourney = suite.slice(
-    suite.indexOf("async function dragMapWhileFollowing"),
-    suite.indexOf("async function zoomMapOneStepWhileFollowing"),
-  );
-  assert.match(dragJourney, /driver\.readMapInteractionSnapshot\(\)/);
-  assert.match(dragJourney, /parseMapFollowTag\(followTag\)\?\.following/);
-  assert.match(dragJourney, /return following && point \? \{ surface, point \} : null/);
-  assert.match(dragJourney, /swipe\(serial, point\.screenX, point\.screenY, end\.x, end\.y/);
-  assert.doesNotMatch(dragJourney, /followProbe\.center[XY]/);
-  assert.doesNotMatch(dragJourney, /queryAndroidSemanticNodes\(/);
-  assert.doesNotMatch(dragJourney, /dumpAndroid\(/);
+  assert.match(suite, /await dragFollowingMap\(driver, result, nativeTransition, readiness\)/);
+  const gestures = readFileSync(new URL("./android-map-gestures.mjs", import.meta.url), "utf8");
+  const dragJourney = gestures.slice(gestures.indexOf("export async function readFollowingMapTarget"), gestures.indexOf("const SPOT_ID"));
+  const shared = readFileSync(new URL("./release-journey-implementations.mjs", import.meta.url), "utf8");
+  const chartPan = shared.slice(shared.indexOf('runtime.transition("chart pan"'), shared.indexOf("if (dragProbe)"));
+  for (const pan of [dragJourney, chartPan]) {
+    assert.match(pan, /driver\.readMapGestureTarget\("drag"\)/);
+    assert.match(pan, /driver\.drag\("map-surface",/);
+    assert.doesNotMatch(pan, /center[XY]|screen[XY]|queryAndroidSemanticNodes\(|dumpAndroid\(|swipe\(/);
+  }
 });
 
 test("native map drags avoid an instrument grid covering the local viewport center", () => {
@@ -5665,7 +5668,8 @@ test("Android indexed click and focus delivery bypasses the accessibility tree",
     service.indexOf("private void handleTap"),
     service.indexOf("private void handleScroll"),
   );
-  assert.match(tap, /parseBounds[\s\S]*renderedTapBounds\(tag, bounds, semanticPath\)/);
+  assert.match(tap, /parseBounds[\s\S]*renderedTapBounds\(tag, bounds, evidence\)/);
+  assert.match(tap, /renderedMapPointMatches\(bounds, evidence, x, y\)[\s\S]*dispatchTapGesture\(x, y\)/);
   const renderedTapBounds = service.slice(
     service.indexOf("private Rect renderedTapBounds"),
     service.indexOf("private boolean currentProviderTargetMatches"),

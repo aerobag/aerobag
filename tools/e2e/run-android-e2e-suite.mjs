@@ -54,7 +54,6 @@ import {
   setAndroidWallClockAndWait,
   useAndroidFixtureNetwork,
   scrollUntilTag,
-  swipe,
   setAndroidRotation,
   shutdownAndroidSemanticDrivers,
   waitFor,
@@ -62,9 +61,9 @@ import {
   waitForAndroidSemanticEvent,
   waitForAndroidOrientation,
 } from "./android-harness.mjs";
+import { dragFollowingMap, inspectTerrainSpot, mapFollowOffsetPx, readMapFollowProbe } from "./android-map-gestures.mjs";
 import { loadAndroidSmokeFixture } from "./android-smoke-fixture.mjs";
 import { LOCAL_PERSISTENCE_PROJECTION, persistenceReceiptFromNode, restartAndroidAfterPersistence } from "./android-persistence.mjs";
-import { clampDragEndpoint } from "./gesture-geometry.mjs";
 import { loadReleaseJourneyFixture } from "./release-journey-fixture.mjs";
 import {
   offlineSyncButtonIsIdle,
@@ -88,7 +87,6 @@ const ROTATION_ROUTE = "KRNT KPWT KPLU";
 const DEFAULT_PACKAGE_SOURCE_PORT = process.env.PACKAGE_SOURCE_PORT ?? "8083";
 const OFFLINE_REGION_IDS = ["ak", "ec", "nc", "ne", "nw", "pac", "sc", "se", "sw"];
 const ROUTE_OVERLAY_PREFIX = "parity:flight-plan-route-overlay:";
-const MAP_FOLLOW_PREFIX = "parity:map-follow-state:";
 const PLATE_SURFACE_TAG = "parity:plate-surface";
 const PLATE_FOLDER_TILE_PREFIX = "parity:plate-folder-tile:";
 const E2E_ARTIFACT_DIR = process.env.AEROBAG_E2E_ARTIFACT_DIR ?? join(tmpdir(), "aerobag-e2e-artifacts");
@@ -577,32 +575,13 @@ async function dismissMapSelection(serial, result, driver = nativeSemanticDriver
 }
 
 async function inspectRawTerrainSpot(serial, result) {
-  const driver = nativeSemanticDriver(serial);
-  let point = null;
-  await nativeTransition(result, "raw SPOT inspector with terrain elevation", {
-    ready: async () => {
-      const surface = await driver.readElement("map-surface");
-      if (!surface) return null;
-      const candidate = await driver.findMapInspectionPoint(surface);
-      return candidate ? { surface, candidate } : null;
-    },
-    act: async ({ surface, candidate }) => {
-      point = candidate;
-      return driver.activateMapInspection(candidate, surface);
-    },
-    complete: async () => {
-      const tray = await driver.readElement("map-selection-tray");
-      const spot = (await driver.readProjection("parity:map-selection-selected:SPOT"))[0];
-      return tray && spot && /(?:^| · )Elev -?\d+(?:$| · )/.test(spot.text) ? spot : null;
-    },
-    responseTimeoutMs: E2E_TIMING.userTransitionDeadlineMs,
-  });
+  const { point, text } = await inspectTerrainSpot(nativeSemanticDriver(serial), result, nativeTransition);
   recordStep(
     result,
     "raw map SPOT inspector opened",
     `screen=${Math.round(point.screenX)},${Math.round(point.screenY)}`,
   );
-  recordCheck(result, "inspector.rawSpotTerrainElevation", true, "numeric terrain elevation");
+  recordCheck(result, "inspector.rawSpotTerrainElevation", true, text);
 }
 
 function parseRouteOverlayTag(tag) {
@@ -632,33 +611,13 @@ async function waitForRouteOverlay(serial, result) {
   recordCheck(result, "chart.flightPlanRouteRendered", true, overlay.tag);
 }
 
-function parseMapFollowTag(tag) {
-  const match = /^parity:map-follow-state:following:(0|1):ownship-x:(-?\d+):ownship-y:(-?\d+):center-x:(-?\d+):center-y:(-?\d+):zoom-centi:(-?\d+)$/.exec(tag);
-  if (!match) return null;
-  return {
-    following: match[1] === "1",
-    ownshipX: Number(match[2]),
-    ownshipY: Number(match[3]),
-    centerX: Number(match[4]),
-    centerY: Number(match[5]),
-    zoomCenti: Number(match[6]),
-    tag,
-  };
-}
-
-function mapFollowOffsetPx(probe) {
-  return Math.hypot(probe.ownshipX - probe.centerX, probe.ownshipY - probe.centerY);
-}
-
 function describeMapFollowProbe(probe) {
   if (!probe) return "<none>";
   return `following=${probe.following} offset=${mapFollowOffsetPx(probe).toFixed(0)}px zoom=${probe.zoomCenti} tag=${probe.tag}`;
 }
 
 function queryMapFollowProbe(serial) {
-  const node = nativeSemanticDriver(serial).readScalarProjection(MAP_FOLLOW_PREFIX)[0] ?? null;
-  const state = node?.["state-description"];
-  return state ? parseMapFollowTag(`${MAP_FOLLOW_PREFIX}${state}`) : null;
+  return readMapFollowProbe(nativeSemanticDriver(serial));
 }
 
 async function waitForMapFollowProbe(serial, predicate, timeoutMs, message) {
@@ -947,41 +906,11 @@ async function dragMapWhileFollowing(serial, result) {
   const driver = nativeSemanticDriver(serial);
   const readiness = [];
   result.diagnostics.map_readiness = readiness;
-  let probe = null;
   try {
-    probe = await nativeTransition(result, "map drag keeps CTR engaged with an offset ownship", {
-      ready: async () => {
-        const started = performance.now();
-        const { surface, point, followTag } = await driver.readMapInteractionSnapshot();
-        const following = parseMapFollowTag(followTag)?.following;
-        readiness.push({
-          snapshot_ms: Math.round(performance.now() - started),
-          following, bounds: surface?.bounds, point,
-        });
-        if (readiness.length > 8) readiness.shift();
-        return following && point ? { surface, point } : null;
-      },
-      diagnose: () => readiness,
-      act: async ({ surface, point }) => {
-        // Follow coordinates are viewport-local and can lie behind instrument
-        // cells. Use an exposed point in actual screen geometry, as taps do.
-        const bounds = rectOfBounds(surface.bounds);
-        const end = clampDragEndpoint(
-          { x: point.screenX, y: point.screenY }, { x: 240, y: 0 },
-          { x: bounds.left + 8, y: bounds.top + 8 },
-          { x: bounds.right - 8, y: bounds.bottom - 8 },
-        );
-        await swipe(serial, point.screenX, point.screenY, end.x, end.y, 650);
-      },
-      complete: async () => {
-        const nextProbe = queryMapFollowProbe(serial);
-        return nextProbe?.following && mapFollowOffsetPx(nextProbe) >= 80 ? nextProbe : null;
-      },
-      responseTimeoutMs: E2E_TIMING.userTransitionDeadlineMs,
-    });
+    await dragFollowingMap(driver, result, nativeTransition, readiness);
   } catch (error) {
     try {
-      probe = queryMapFollowProbe(serial);
+      const probe = queryMapFollowProbe(serial);
       error.message += `; lastProbe=${describeMapFollowProbe(probe)}`;
     } catch (diagnosticError) {
       error.message += `; lastProbe unavailable: ${diagnosticError.message}`;

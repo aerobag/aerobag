@@ -8,6 +8,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
+  adbArgs,
   assertNoAerobagAnr,
   androidDisplayRotationState,
   androidImeShownFromDumpsys,
@@ -233,6 +234,26 @@ test("emulator input is configured before the launcher advertises readiness", ()
   assert.ok(launcher.indexOf('configure_emulator_input.sh" "$ANDROID_SERIAL"') < launcher.indexOf('echo "Android HWUI drawing enabled"'));
 });
 
+test("the adb transport refuses shell gestures even when a helper assembles the command dynamically", () => {
+  for (const command of [
+    ["shell", "input", "tap", "11", "22"],
+    ["shell", "input", "touchscreen", "swipe", "10", "20", "10", "100", "650"],
+    ["shell", "cmd input -d 0 motionevent DOWN 1 2"],
+    ["shell", "input", "touchscreen", "-d", "0", "draganddrop", "1", "2", "3", "4"],
+    ["exec-out", "/system/bin/input", "tap", "11", "22"],
+    ["shell", "sh", "-c", "'input touchscreen swipe 1 2 3 4'"],
+  ]) {
+    assert.throws(() => adbArgs("serial", command), /semantic driver/);
+  }
+  for (const command of [
+    ["shell", "input", "keyevent", "KEYCODE_BACK"],
+    ["shell", "input", "text", "tap"],
+    ["exec-out", "screencap", "-p"],
+    ["shell", "dumpsys", "input_method"],
+    ["shell", "settings", "put", "secure", "accessibility_enabled", "1"],
+  ]) assert.deepEqual(adbArgs("serial", command), ["-s", "serial", ...command]);
+});
+
 test("Android physical taps dispatch once and defer success to semantic completion", () => {
   const harness = readFileSync(new URL("android-harness.mjs", import.meta.url), "utf8");
   const click = harness.slice(
@@ -273,7 +294,8 @@ test("Android physical taps dispatch once and defer success to semantic completi
     import.meta.url,
   ), "utf8");
   assert.doesNotMatch(service, /\/await-touch|TouchReceipt/);
-  assert.match(service, /respondAction\(socket, true, "physical tap gesture rejected\\n"\)/);
+  assert.match(service, /respondAction\(socket, tapRenderedNode\(queryOf\(path\)\), "physical tap target rejected\\n"\)/);
+  assert.match(service, /return dispatchTimedGesture\(path, 80, "tap"/);
   assert.match(service, /ProviderProjection projection = providerProjection\(tag, true\)/);
   assert.match(service, /fields\.getOrDefault\("window-focus", "false"\)/);
   const providerTapStart = service.indexOf(

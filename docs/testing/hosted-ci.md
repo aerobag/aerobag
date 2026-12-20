@@ -33,6 +33,25 @@ when a newer push canceled its predecessor. Do not call a repeated application
 timeout an infrastructure flake without examining its retained action/rendering
 evidence. This does not add a second full qualification wait before staging.
 
+## Android gesture delivery (December 20)
+
+The [December 16 airport scroll](#airport-info-drag-delivery-december-16)
+investigation exposed a second user of shell swipes in the native map-follow
+journey. A controlled API 34 experiment held the map's initial DOWN handler
+for 665 or 900 ms during a 650 ms drag. Both shell trials produced zero MOVE
+samples and zero map offset. Sending the full stroke through Android's
+`dispatchGesture` preserved 41 samples in both delayed trials. Count the
+historical samples as well as the event itself, since Android can batch an
+entire path into one MOVE. In one 900 ms trial Android reported delivery
+276 ms before the app finished handling UP. The journey still checks that
+CTR stays engaged, that the offset reaches 80 px and that it survives zoom.
+
+[Driver protocol 35](../e2e-tests.md#android-physical-gestures) also covers
+the map inspection point and the second tap on the retained replay control.
+The qualification audit checks helpers for new shell gestures and the ADB
+transport rejects them at runtime. The controlled failure was in drag
+delivery. Neither tap was implicated in a hosted failure.
+
 ## Android popup rendering (December 20)
 
 [Run 50642739642](https://github.com/aerobag/aerobag/actions/runs/50642739642/job/156270269834)

@@ -139,3 +139,36 @@ test("new consumers are discovered even when omitted from the manual audit list"
   assert.equal(violations[0].filename, "tools/e2e/nested/new-helper.mjs");
   assert.match(violations[0].message, /missing from AUDITED_JOURNEY_FILES/);
 });
+
+test("shell touches are forbidden even in act, transport modules, and unregistered helpers", t => {
+  const root = mkdtempSync(join(tmpdir(), "aerobag-touch-audit-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const path of AUDITED_JOURNEY_FILES) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), "");
+  }
+  mkdirSync(join(root, "tools/e2e/nested"));
+  const offenders = {
+    "tools/e2e/run-android-e2e-suite.mjs": 'nativeTransition(result, "drag", { act: p => adb(serial, ["shell", "input", "touchscreen", "swipe", p.x, p.y]) });',
+    "tools/e2e/semantic-journey-driver.mjs": 'adb(this.serial, ["shell", "input", "tap", x, y]);',
+    "tools/e2e/android-harness.mjs": 'const args = ["shell", "input", "-d", display, "motionevent", "DOWN"];',
+    "tools/e2e/nested/helper.mjs": 'runAdb(serial, ["shell", "cmd input touchscreen draganddrop 1 2 3 4"]);',
+    "ui/web-app/scripts/helper.mjs": 'exec(`adb -s ${serial} shell input tap ${x} ${y}`);',
+  };
+  for (const [path, source] of Object.entries(offenders)) writeFileSync(join(root, path), source);
+  writeFileSync(join(root, "tools/e2e/keys.mjs"), 'adb(serial, ["shell", "input", "keyevent", code]);');
+  writeFileSync(join(root, "tools/e2e/fake.test.mjs"), 'adb(serial, ["shell", "input", "tap", x, y]);');
+  const errors = auditQualificationJourneys(root);
+  assert.deepEqual(errors.map(e => e.filename).sort(), Object.keys(offenders).sort());
+  for (const error of errors) assert.match(error.message, /semantic driver/);
+});
+
+test("map actions consume readiness and keep physical input out of observations", () => {
+  const errors = auditJourneyStructure(`nativeTransition(result, "inspect", {
+    ready: () => driver.readMapGestureTarget("inspect"),
+    act: async target => driver.activateMapInspection(await driver.readMapGestureTarget("inspect")),
+    complete: () => tapRetainedAndroidTarget(serial, target),
+  });`);
+  assert.ok(errors.some(e => /rediscover.*readMapGestureTarget/.test(e.message)));
+  assert.ok(errors.some(e => /complete callback invokes mutating.*tapRetainedAndroidTarget/.test(e.message)));
+});

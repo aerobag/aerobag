@@ -10,19 +10,20 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 import {
   AndroidSemanticJourneyDriver, androidElementEnabled, androidElementSemanticTag,
-  androidSemanticTag, androidDataStatusRowsFromStateTag, androidMapInspectionPoint,
+  androidSemanticTag, androidDataStatusRowsFromStateTag, androidMapSelectionEntryFromState,
   androidElementMayRequireHorizontalScroll, androidElementMayRequireVerticalScroll, establishRevealedElement,
   androidPageTag,
   androidProjectionMayRequireVerticalScan,
   androidActionCandidates,
 } from "./semantic-journey-driver.mjs";
+import { dragFollowingMap, inspectTerrainSpot, readFollowingMapTarget, readMapFollowProbe } from "./android-map-gestures.mjs";
 import { createJourneyRuntime } from "./release-journey-runtime.mjs";
 import { seekReceiverReplay, selectAndroidSettingsSliderStop, selectTrayOptionMatching } from "./release-journey-implementations.mjs";
 import { androidTag, queryAndroidExactProjection, queryAndroidSemanticNodes, rectOfBounds,
   clickAndroidSemanticNode, dragAndroidSemanticNode, androidSemanticTargetStateMatches, androidSemanticReadinessStateMatches,
-  androidFailureResult,
+  androidFailureResult, tapRetainedAndroidTarget,
 } from "./android-harness.mjs";
-import { chooseUnobscuredMapPoint } from "./gesture-geometry.mjs";
+import { chooseUnobscuredMapPoint, clampDragEndpoint } from "./gesture-geometry.mjs";
 import { ObservationTimeoutError, performTransition, TransientObservationError } from "./transition-contract.mjs";
 import { androidObservationBackend, rejectObservationOverrides } from "./android-observation-contract.mjs";
 
@@ -46,7 +47,7 @@ function device() {
     androidActionCandidates,
     clickAndroidSemanticNode: () => assert.fail("unexpected physical input"),
     setAndroidSemanticProgress: () => assert.fail("unexpected progress input"),
-    chooseUnobscuredMapPoint, androidMapInspectionPoint,
+    chooseUnobscuredMapPoint, clampDragEndpoint, androidMapSelectionEntryFromState,
     androidElementMayRequireHorizontalScroll, androidElementMayRequireVerticalScroll,
     androidProjectionMayRequireVerticalScan,
     observeUntil: async (_description, probe) => ({ value: await probe() }),
@@ -84,6 +85,15 @@ function device() {
   ).trim()})`, context);
   context.queryAndroidExactProjection = runInNewContext(`(${queryAndroidExactProjection})`, context);
   context.queryAndroidSemanticNodes = runInNewContext(`(${queryAndroidSemanticNodes})`, context);
+  context.androidActionCandidateMatches = runInNewContext(`(${source.slice(
+    source.indexOf("function androidActionCandidateMatches("), source.indexOf("export function androidElementMayRequireVerticalScroll("),
+  ).trim()})`, context);
+  const harness = readFileSync(new URL("android-harness.mjs", import.meta.url), "utf8");
+  context.androidPhysicalTapTarget = runInNewContext(`(${harness.slice(
+    harness.indexOf("function androidPhysicalTapTarget("), harness.indexOf("export function tapRetainedAndroidTarget("),
+  )})`, context);
+  context.tapRetainedAndroidTarget = runInNewContext(`(${tapRetainedAndroidTarget})`, context);
+  context.dragAndroidSemanticNode = runInNewContext(`(${dragAndroidSemanticNode})`, context);
   context.queryFirstAndroidSemanticNode = helper("queryFirstAndroidSemanticNode", "readinessEvidenceMatchesTag");
   context.androidProjectedElement = helper("androidProjectedElement", "queryFirstAndroidSemanticNode");
   context.readinessEvidenceMatchesTag = runInNewContext(`(${source.slice(
@@ -93,7 +103,12 @@ function device() {
     source.indexOf("function activateAndroidSemanticTag("), source.indexOf("export function androidPageIdFromStartupStateTag("),
   ).trim()})`, context);
   const driver = new AndroidSemanticJourneyDriver("no-device", {});
-  for (const name of ["readAction", "performAction", "readScalarProjection", "readProjection", "scanProjection", "revealProjectionMatching", "readElement", "readPage", "readPageRoot", "revealElement", "findMapInspectionPoint", "readMapInteractionSnapshot", "setProgress", "drag"]) {
+  for (const name of [
+    "readAction", "performAction", "readRepeatedAction", "performRepeatedAction",
+    "readScalarProjection", "readProjection", "scanProjection", "revealProjectionMatching",
+    "readElement", "readPage", "readPageRoot", "revealElement",
+    "activateMapInspection", "readMapGestureTarget", "setProgress", "drag",
+  ]) {
     driver[name] = runInNewContext(`({ ${AndroidSemanticJourneyDriver.prototype[name]} }).${name}`, context);
   }
   return {
@@ -552,29 +567,224 @@ test("provider unavailability and permanent failures stay errors, never absence 
   assert.equal(modeled.requests.length, 3);
 });
 
+const mapSurface = {
+  bounds: "[0,0][1000,1000]", "resource-id": "parity:map-surface", visible: "true", enabled: "true",
+  "state-description": "enabled:true:window-focus:true", "semantic-path": "projection-provider:process:42",
+};
+
+for (const gesture of ["inspect", "pause"]) {
+  test(`Android ${gesture} makes one timed request against retained evidence and propagates failures`, async () => {
+    const { driver, context, requests, snapshots } = device();
+    const tag = gesture === "inspect" ? "parity:map-surface" : "parity:playback-play-toggle";
+    const target = { test_id: tag, semantic_path: mapSurface["semantic-path"], bounds: mapSurface.bounds, enabled: true };
+    const point = { screenX: 700.4, screenY: 701.6 };
+    const action = "playback-play-toggle";
+    // The current index may already hold another control at the same position.
+    snapshots.set(tag, { ...mapSurface, "resource-id": tag, "semantic-path": "projection-provider:other:1" });
+    const send = async () => {
+      if (gesture === "inspect") return driver.activateMapInspection({ ...target, point });
+      return driver.performRepeatedAction(action, target, await driver.readRepeatedAction(action, target));
+    };
+    const calls = [];
+    let response = { status: 0, stdout: "ok\n", stderr: "" };
+    context.semanticDriverActionRequest = (port, path) => {
+      assert.equal(port, 19191);
+      calls.push(new URL(path, "http://driver"));
+      return response;
+    };
+    await send();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].pathname, "/tap");
+    assert.deepEqual(Object.fromEntries(calls[0].searchParams), {
+      tag, path: target.semantic_path, bounds: target.bounds,
+      ...(gesture === "inspect" ? { x: "700", y: "702" } : {}),
+    });
+    for (const failure of [
+      { status: 22, stdout: "physical tap target rejected", stderr: "" },
+      { status: 22, stdout: "Physical gesture was rejected, canceled, or not delivered", stderr: "" },
+      { status: 28, stdout: "", stderr: "transport timed out" },
+      { status: 0, stdout: "invalid", stderr: "" },
+    ]) {
+      response = failure;
+      const before = calls.length;
+      await assert.rejects(send(), /Android physical tap/);
+      assert.equal(calls.length, before + 1);
+    }
+    if (gesture === "inspect") {
+      await assert.rejects(driver.activateMapInspection(target), /surface and point/);
+      await assert.rejects(driver.activateMapInspection({ ...target, point, test_id: "parity:other" }), /surface and point/);
+    } else {
+      await assert.rejects(driver.performRepeatedAction(action, target, { ...target }), /did not retain/);
+      await assert.rejects(driver.readRepeatedAction("other", target), /retained exact target/);
+    }
+    assert.equal(calls.length, 5);
+    assert.deepEqual(requests, [], "neither input may look for a substitute target");
+  });
+}
+
+for (const outcome of ["paused", "still playing", "replaced"]) {
+  test(`replay pause requires the retained Play button and a playback change: ${outcome}`, async t => {
+    const { driver, snapshots, context, onTap } = device();
+    const tag = "parity:playback-play-toggle";
+    const control = { ...mapSurface, "resource-id": tag, "center-reachable": "true" };
+    snapshots.set(tag, control);
+    const artifactDir = mkdtempSync(join(tmpdir(), "aerobag-replay-pause-"));
+    t.after(() => rmSync(artifactDir, { recursive: true, force: true }));
+    let playing = false, clock = 0;
+    const scheduler = { now: () => clock, setTimeout, clearTimeout };
+    driver.waitForObservation = async ms => { clock += ms; };
+    driver.readSessionRevision = async () => 123;
+    const runtime = createJourneyRuntime({
+      journey: { id: "test.replay-pause", assertions: [] }, platform: "android", driver, artifactDir,
+    });
+    const taps = [];
+    onTap((_serial, id, _bounds, path) => {
+      taps.push([id, path]);
+      playing = true;
+      return true;
+    });
+    const { handle } = await runtime.repeatableAction("play", "playback-play-toggle", {
+      scheduler, complete: () => playing,
+    });
+    if (outcome === "replaced") snapshots.set(tag, { ...control, "semantic-path": "projection-provider:other:1" });
+    context.semanticDriverActionRequest = (_, path) => {
+      const params = new URL(path, "http://driver").searchParams;
+      taps.push([params.get("tag"), params.get("path")]);
+      if (params.get("path") !== snapshots.get(tag)["semantic-path"]) {
+        return { status: 22, stdout: "physical tap target rejected" };
+      }
+      if (outcome !== "still playing") playing = false;
+      return { status: 0, stdout: "ok" };
+    };
+    const pause = runtime.repeatAction("pause", handle, { scheduler, complete: () => !playing });
+    if (outcome === "paused") await pause;
+    else await assert.rejects(pause, outcome === "replaced" ? /target rejected/ : /timed out/);
+    assert.deepEqual(taps, [[tag, control["semantic-path"]], [tag, control["semantic-path"]]]);
+  });
+}
+
+// Run the real transition contract and advance the clock only between reads.
+async function controlledTransition(_result, description, contract) {
+  let clock = 0;
+  return (await performTransition(description, {
+    ...contract, scheduler: { now: () => clock, setTimeout, clearTimeout },
+    waitForObservation: async (ms) => { clock += ms; },
+  })).value;
+}
+
+for (const outcome of ["moves", "canceled", "unchanged", "lost follow", "short move", "preexisting"]) {
+  test(`CTR drag uses one clamped exposed stroke and requires an actual offset: ${outcome}`, async () => {
+    const { driver, context, snapshots } = device();
+    // Both the viewport center and first candidate are behind instruments.
+    const surface = { ...mapSurface, bounds: "[40,128][540,1128]" };
+    snapshots.set(surface["resource-id"], surface);
+    snapshots.set("parity:instruments", { "resource-id": "parity:instruments", bounds: "[160,550][332,910]" });
+    const follow = (offset, engaged = 1) => {
+      const id = projections.get("parity:map-follow-state:");
+      snapshots.set(id, { "resource-id": id, "state-description":
+        `following:${engaged}:ownship-x:${250 + offset}:ownship-y:500:center-x:250:center-y:500:zoom-centi:1139` });
+    };
+    follow(outcome === "preexisting" ? 100 : 0);
+    let sent = 0;
+    context.semanticDriverActionRequest = (_, path) => {
+      sent++;
+      const url = new URL(path, "http://driver");
+      assert.equal(url.pathname, "/drag");
+      assert.deepEqual(Object.fromEntries(url.searchParams), {
+        tag: "parity:map-surface", path: surface["semantic-path"], bounds: surface.bounds,
+        start_x: "390", start_y: "828", end_x: "532", end_y: "828",
+      });
+      if (outcome === "canceled") return { status: 22, stdout: "gesture canceled" };
+      if (outcome === "moves") follow(142);
+      if (outcome === "lost follow") follow(142, 0);
+      if (outcome === "short move") follow(79);
+      return { status: 0, stdout: "ok" };
+    };
+    const result = { diagnostics: {} };
+    const run = dragFollowingMap(driver, result, controlledTransition, []);
+    if (outcome === "moves") await run;
+    else {
+      const error = outcome === "canceled" ? /gesture canceled/ :
+        outcome === "preexisting" ? /already satisfied/ : /timed out/;
+      await assert.rejects(run, error);
+    }
+    assert.equal(sent, outcome === "preexisting" ? 0 : 1);
+  });
+}
+
+for (const elevation of ["512", "-14", "--", "512ft", ""]) {
+  test(`an exposed SPOT tap needs a numeric elevation before the coordinates: "${elevation}"`, async () => {
+    const { driver, context, snapshots } = device();
+    snapshots.set(mapSurface["resource-id"], mapSurface);
+    let sent = 0;
+    context.semanticDriverActionRequest = (_, path) => {
+      sent++;
+      assert.equal(new URL(path, "http://driver").pathname, "/tap");
+      snapshots.set("parity:map-selection-tray", { "resource-id": "parity:map-selection-tray", visible: "true" });
+      snapshots.set(projections.get("parity:map-selection-state:"), {
+        "state-description": `selected:SPOT:category:navaid:text:SPOT · Elev ${elevation} 46.9420%2C -122.4002 · 46.9420%2C -122.4002:centered:none:offset-px:none:detail:none`,
+      });
+      return { status: 0, stdout: "ok" };
+    };
+    const run = inspectTerrainSpot(driver, {}, controlledTransition);
+    if (["512", "-14"].includes(elevation)) await run;
+    else await assert.rejects(run, /timed out/);
+    assert.equal(sent, 1);
+  });
+}
+
+for (const outcome of ["selected", "ignored", "no tray"]) {
+  test(`a nearby airport's elevation cannot satisfy a terrain inspection: ${outcome}`, async () => {
+    const { driver, snapshots, context, onTap } = device();
+    snapshots.set(mapSurface["resource-id"], mapSurface);
+    const actionTag = "parity:map-selection-item:navaid-SPOT";
+    const select = (label) => snapshots.set(projections.get("parity:map-selection-state:"), {
+      "state-description": `selected:${label}:text:${label} · Elev 433 47.45%2C -122.3`,
+    });
+    const taps = [];
+    context.semanticDriverActionRequest = (_, path) => {
+      taps.push(new URL(path, "http://driver").searchParams.get("tag"));
+      select("KSEA");
+      if (outcome !== "no tray") {
+        snapshots.set("parity:map-selection-tray", { "resource-id": "parity:map-selection-tray", visible: "true" });
+        snapshots.set(actionTag, { ...mapSurface, "resource-id": actionTag, "center-reachable": "true" });
+      }
+      return { status: 0, stdout: "ok" };
+    };
+    onTap((_serial, tag) => {
+      taps.push(tag);
+      if (outcome === "selected") select("SPOT");
+      return true;
+    });
+    const run = inspectTerrainSpot(driver, {}, controlledTransition);
+    if (outcome === "selected") assert.match((await run).text, /^SPOT · Elev 433 /);
+    else await assert.rejects(run, /timed out/);
+    assert.deepEqual(taps, outcome === "no tray" ? ["parity:map-surface"] : ["parity:map-surface", actionTag]);
+  });
+}
+
 test("map gesture geometry bypasses the tree without ignoring controls or stale surfaces", async () => {
-  const { driver, snapshots, respondWith } = device();
-  const surface = {
-    bounds: "[0,0][1000,1000]", "resource-id": "parity:map-surface", visible: "true",
-  };
-  // Exercise the surface lookup too, as both shared taps and native CTR drags
-  // do. Supplying fake geometry here missed its tree-queue dependency.
-  const read = async () => {
-    const ready = await driver.readElement("map-surface");
-    return ready && driver.findMapInspectionPoint(ready);
-  };
+  const { driver, snapshots, requests, respondWith } = device();
+  const surface = mapSurface;
+  const read = () => driver.readMapGestureTarget("inspect");
   assert.equal(await read(), null, "an absent surface is not evidence of an unobscured map");
   snapshots.set(surface["resource-id"], surface);
   snapshots.set("parity:instrument-panel", {
     "resource-id": "parity:instrument-panel", bounds: "[200,600][400,800]",
   });
-  const point = await read();
-  assert.ok(point);
-  assert.equal(point.screenX, 700, "skip the first candidate because an instrument covers it");
-  assert.equal(point.screenY, 700);
-  const ready = await driver.readElement("map-surface");
+  const ready = await read();
+  assert.equal(requests.length, 2, "one atomic geometry read per attempt");
+  assert.equal(ready.point.screenX, 700, "skip the first candidate because an instrument covers it");
+  assert.equal(ready.point.screenY, 700);
   snapshots.set(surface["resource-id"], { ...surface, bounds: "[0,0][500,1000]" });
-  assert.equal(await driver.findMapInspectionPoint(ready), null, "re-observe after a layout change");
+  assert.equal((await read()).point.screenX, 150, "recompute geometry after a layout change");
+  snapshots.set(surface["resource-id"], { ...surface, "semantic-path": "projection-provider:new:42" });
+  assert.notEqual((await read()).semantic_path, ready.semantic_path, "same rectangle in a new process");
+  await assert.rejects(driver.drag("map-surface", { x: 240, y: 0 }, { ...ready, point: null }), /exposed point/);
+  for (const change of [{ enabled: "false" }, { visible: "false" }, { "state-description": "window-focus:false" }]) {
+    snapshots.set(surface["resource-id"], { ...surface, ...change });
+    assert.equal(await driver.readMapGestureTarget("drag"), null);
+  }
   respondWith({ status: 28, stdout: "", stderr: "provider busy" });
   await assert.rejects(read(), TransientObservationError);
 });
@@ -593,21 +803,15 @@ test("native gesture readiness takes one device snapshot, retaining follow and o
   const { driver, snapshots, requests, respondWith } = device();
   const native = readFileSync(new URL("run-android-e2e-suite.mjs", import.meta.url), "utf8");
   const drag = native.slice(native.indexOf("async function dragMapWhileFollowing"), native.indexOf("async function zoomMapOneStepWhileFollowing"));
-  const context = { driver, performance, readiness: [] };
-  context.parseMapFollowTag = runInNewContext(`(${native.slice(
-    native.indexOf("function parseMapFollowTag("), native.indexOf("function mapFollowOffsetPx("),
-  ).trim()})`);
-  const ready = runInNewContext(`(async () => {${drag.match(/ready: async \(\) => \{([\s\S]*?)\n      \},\n      diagnose:/)[1]}})`, context);
+  const readiness = [];
   const read = async () => {
     const before = requests.length;
-    try { return await ready(); } finally {
+    try { return await readFollowingMapTarget(driver, readiness); } finally {
       assert.equal(requests.length - before, 1, "never serialize separate state/surface/obstacle round trips");
     }
   };
   assert.equal(await read(), null);
-  snapshots.set("parity:map-surface", {
-    "resource-id": "parity:map-surface", visible: "true", bounds: "[0,0][1000,1000]",
-  });
+  snapshots.set("parity:map-surface", mapSurface);
   const followId = projections.get("parity:map-follow-state:");
   const follow = (following) => snapshots.set(followId, {
     "resource-id": followId,
@@ -642,26 +846,15 @@ test("native gesture readiness takes one device snapshot, retaining follow and o
 
 test("native map-follow state uses the shared scalar reader for presence and absence", () => {
   const { driver, snapshots, respondWith } = device();
-  const native = readFileSync(new URL("run-android-e2e-suite.mjs", import.meta.url), "utf8");
-  const context = {
-    nativeSemanticDriver: () => driver,
-    MAP_FOLLOW_PREFIX: "parity:map-follow-state:",
-    queryAndroidExactProjection: () => assert.fail("native state must share the provider-only reader"),
-  };
-  const helper = (name, next) => runInNewContext(`(${native.slice(
-    native.indexOf(`function ${name}(`), native.indexOf(next),
-  ).trim()})`, context);
-  context.parseMapFollowTag = helper("parseMapFollowTag", "function mapFollowOffsetPx(");
-  const read = helper("queryMapFollowProbe", "async function waitForMapFollowProbe(");
-  assert.equal(read("no-device"), null);
+  assert.equal(readMapFollowProbe(driver), null);
   const tag = projections.get("parity:map-follow-state:");
   snapshots.set(tag, { "state-description": "following:1:ownship-x:300:ownship-y:700:center-x:500:center-y:500:zoom-centi:1139" });
-  assert.equal(read("no-device").following, true);
-  assert.equal(read("no-device").ownshipX, 300);
+  assert.equal(readMapFollowProbe(driver).following, true);
+  assert.equal(readMapFollowProbe(driver).ownshipX, 300);
   snapshots.delete(tag);
-  assert.equal(read("no-device"), null);
+  assert.equal(readMapFollowProbe(driver), null);
   respondWith({ status: 28, stdout: "", stderr: "provider busy" });
-  assert.throws(() => read("no-device"), TransientObservationError);
+  assert.throws(() => readMapFollowProbe(driver), TransientObservationError);
 });
 
 test("status popup and service collections prove absence without tree access", async () => {

@@ -13,7 +13,7 @@ import {
   displayBoundsFromXml, dumpAndroid, findNode, findNodes, focusAndroidSemanticNode,
   readAndroidScrollSurface, pressKey, rectOfBounds, screencapPng,
   queryAndroidSemanticNodes, scrollAndroidAndAwait, setAndroidSemanticText,
-  setAndroidSemanticProgress,
+  setAndroidSemanticProgress, tapRetainedAndroidTarget,
   queryAndroidExactProjection, queryAndroidStartupProjection,
   semanticProjectionFields,
   scrollUntilTag, scrollUntilTagPrefix,
@@ -23,7 +23,7 @@ import {
   E2E_TIMING, ObservationTimeoutError, observeUntil, performTransition,
   TerminalObservationError, TransientObservationError,
 } from "./transition-contract.mjs";
-import { chooseUnobscuredMapPoint } from "./gesture-geometry.mjs";
+import { chooseUnobscuredMapPoint, clampDragEndpoint } from "./gesture-geometry.mjs";
 
 const ANDROID_EXACT_SCALAR_PROJECTIONS = new Map([
   ["parity:live-overlay:", "org.aerobag.app:id/e2e_live_overlay_projection"],
@@ -63,7 +63,7 @@ export function androidMapSelectionEntryFromState(state, expected = "") {
 export const SEMANTIC_DRIVER_OPERATIONS = Object.freeze([
   "reset", "resetApplicationData", "resetApplicationDataExpectingStartupFailure", "openPage", "readCurrentPage", "readPage", "readNavigationAction", "activateNavigation",
   "openChooser", "readOption", "selectOption",
-  "inspectMap", "findMapInspectionPoint", "activateMapInspection", "performAction",
+  "inspectMap", "readMapGestureTarget", "activateMapInspection", "performAction",
   "readRepeatedAction", "performRepeatedAction",
   "focusText", "enterText", "submit", "drag", "setProgress", "zoom", "hover", "copyText", "readElement", "readProjection",
   "readAction", "readSessionRevision", "findProjectionMatching", "revealElement", "scanProjection",
@@ -114,10 +114,10 @@ export class SemanticJourneyDriver {
     throw new Error(`${this.platform} driver does not implement selectOption`);
   }
   async inspectMap() { return inspectSemanticMap(this); }
-  async findMapInspectionPoint(_readyElement) {
-    throw new Error(`${this.platform} driver does not implement map inspection geometry`);
+  async readMapGestureTarget(_gesture) {
+    throw new Error(`${this.platform} driver does not implement map gesture geometry`);
   }
-  async activateMapInspection(_point, _readyElement) {
+  async activateMapInspection(_readyElement) {
     throw new Error(`${this.platform} driver does not implement activateMapInspection`);
   }
   async performAction(_actionId, _readyElement) {
@@ -270,13 +270,8 @@ export async function inspectSemanticMap(
   } = {},
 ) {
   return transition("inspect map position", {
-    ready: async () => {
-      const surface = await driver.readElement("map-surface");
-      if (!surface) return null;
-      const point = await driver.findMapInspectionPoint(surface);
-      return point ? { surface, point } : null;
-    },
-    act: ({ surface, point }) => driver.activateMapInspection(point, surface),
+    ready: () => driver.readMapGestureTarget("inspect"),
+    act: (target) => driver.activateMapInspection(target),
     complete: () => driver.readElement("map-selection-tray"),
   });
 }
@@ -449,18 +444,22 @@ export class WebSemanticJourneyDriver extends SemanticJourneyDriver {
     await this.transport.click(webTestIdSelector(readyElement.test_id), readyElement);
   }
 
-  async activateMapInspection({ x, y }) {
+  async activateMapInspection({ point: { x, y } }) {
     return this.transport.pointerClick('[data-testid="map-surface"]', x, y);
   }
 
-  async findMapInspectionPoint(readyElement) {
+  async readMapGestureTarget(gesture) {
+    const surface = await this.readElement("map-surface");
+    // Browser drags use the transport's pointer hit test.
+    if (!surface || gesture === "drag") return surface;
     const obstacles = await this.transport.collectRenderedTestIdBounds();
-    return chooseUnobscuredMapPoint(
-      readyElement.bounds,
+    const point = chooseUnobscuredMapPoint(
+      surface.bounds,
       obstacles
         .filter(({ id }) => id !== "map-surface" && id !== "parity:map-surface")
         .map(({ bounds }) => bounds),
     );
+    return point ? { ...surface, point } : null;
   }
 
   async performAction(actionId, readyElement) {
@@ -839,18 +838,6 @@ export function androidElementEnabled(node) {
   return projected == null ? node.enabled === "true" : projected === "true";
 }
 
-export function androidMapInspectionPoint(readyElement, indexed) {
-  if (!readyElement?.bounds || !indexed.some((node) =>
-    androidTag(node) === "parity:map-surface" && node.bounds === readyElement.bounds)) return null;
-  const obstacles = indexed
-    .filter((node) => androidTag(node) !== "parity:map-surface")
-    .map((node) => {
-      try { return rectOfBounds(node.bounds); } catch { return null; }
-    })
-    .filter(Boolean);
-  return chooseUnobscuredMapPoint(rectOfBounds(readyElement.bounds), obstacles);
-}
-
 function androidProjectedElement(node, elementId = androidTag(node)) {
   if (!node) return null;
   return {
@@ -1154,36 +1141,31 @@ export class AndroidSemanticJourneyDriver extends SemanticJourneyDriver {
     );
   }
 
-  async activateMapInspection({ x, y }, readyElement) {
-    if (!readyElement?.bounds) throw new Error("Android map surface has no semantic bounds");
-    const bounds = rectOfBounds(readyElement.bounds);
-    const px = bounds.left + Math.round(bounds.width * x);
-    const py = bounds.top + Math.round(bounds.height * y);
-    adb(this.serial, ["shell", "input", "tap", String(px), String(py)]);
+  async activateMapInspection(readyElement) {
+    const point = readyElement?.point;
+    if (!readinessEvidenceMatchesTag("parity:map-surface", readyElement) ||
+      !Number.isFinite(point?.screenX) || !Number.isFinite(point?.screenY)) {
+      throw new Error("Android map inspection has no matching surface and point");
+    }
+    tapRetainedAndroidTarget(this.serial, readyElement, point);
   }
 
-  async findMapInspectionPoint(readyElement) {
-    if (!readyElement?.bounds) return null;
-    const indexed = queryAndroidSemanticNodes(this.serial, "", {
-      prefix: true,
-      includeDescendantText: false,
-    });
-    return androidMapInspectionPoint(readyElement, indexed);
-  }
-
-  async readMapInteractionSnapshot() {
-    // Native gesture readiness needs follow state, map bounds and obstacles.
-    // Fetch them together, not three device round trips per readiness sample.
+  async readMapGestureTarget() {
+    // Surface, obstacles and follow state belong to the same rendered frame.
     const indexed = queryAndroidSemanticNodes(this.serial, "", {
       prefix: true, includeDescendantText: false,
     });
-    const map = indexed.find((node) => androidTag(node) === "parity:map-surface" && node.visible === "true");
-    const surface = map ? androidProjectedElement(map, "map-surface") : null;
-    const follow = indexed.find((node) =>
+    const map = indexed.find(node => androidTag(node) === "parity:map-surface");
+    if (map?.visible !== "true" || map.enabled !== "true" || !map.bounds || !map["semantic-path"] ||
+        !/(?:^|:)window-focus:true(?:$|:)/.test(map["state-description"])) return null;
+    const obstacles = indexed.filter(node => node !== map && node.bounds)
+      .map(node => rectOfBounds(node.bounds));
+    const point = chooseUnobscuredMapPoint(rectOfBounds(map.bounds), obstacles);
+    if (!point) return null;
+    const follow = indexed.find(node =>
       node["resource-id"] === ANDROID_EXACT_SCALAR_PROJECTIONS.get("parity:map-follow-state:"));
     return {
-      surface,
-      point: androidMapInspectionPoint(surface, indexed),
+      ...androidProjectedElement(map, "map-surface"), point,
       followTag: follow ? `parity:map-follow-state:${follow["state-description"] ?? ""}` : null,
     };
   }
@@ -1221,14 +1203,7 @@ export class AndroidSemanticJourneyDriver extends SemanticJourneyDriver {
     ) {
       throw new Error(`Android repeated action ${actionId} target no longer matches its identity`);
     }
-    const bounds = rectOfBounds(retainedTarget.bounds);
-    adb(this.serial, [
-      "shell",
-      "input",
-      "tap",
-      String(Math.round(bounds.left + bounds.width / 2)),
-      String(Math.round(bounds.top + bounds.height / 2)),
-    ]);
+    tapRetainedAndroidTarget(this.serial, retainedTarget);
   }
 
   async readAction(actionId) {
@@ -1314,12 +1289,18 @@ export class AndroidSemanticJourneyDriver extends SemanticJourneyDriver {
       throw new Error(`Android drag surface ${surfaceId} has no matching readiness evidence`);
     }
     const bounds = rectOfBounds(readyElement.bounds);
-    // The chart's instrument grid occupies its center. Start shared map drags
-    // on exposed chart pixels so the gesture reaches the map input layer.
-    const startX = bounds.left + bounds.width * 0.75;
-    const startY = bounds.top + bounds.height * 0.72;
-    const endX = Math.max(bounds.left + 8, Math.min(bounds.right - 8, startX + x));
-    const endY = Math.max(bounds.top + 8, Math.min(bounds.bottom - 8, startY + y));
+    const map = surfaceId === "map-surface";
+    const point = readyElement.point;
+    if (map && (!Number.isFinite(point?.screenX) || !Number.isFinite(point?.screenY))) {
+      throw new Error("Android map drag requires an exposed point from readiness");
+    }
+    const startX = map ? Math.round(point.screenX) : bounds.left + bounds.width * 0.75;
+    const startY = map ? Math.round(point.screenY) : bounds.top + bounds.height * 0.72;
+    const { x: endX, y: endY } = clampDragEndpoint(
+      { x: startX, y: startY }, { x, y },
+      { x: bounds.left + 8, y: bounds.top + 8 },
+      { x: bounds.right - 8, y: bounds.bottom - 8 },
+    );
     dragAndroidSemanticNode(this.serial, semanticTag, readyElement.bounds, readyElement.semantic_path,
       { startX, startY, endX, endY });
     return { startX, startY, endX, endY };

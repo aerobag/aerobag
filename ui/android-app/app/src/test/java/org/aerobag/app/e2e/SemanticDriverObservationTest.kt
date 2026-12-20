@@ -55,9 +55,9 @@ class SemanticDriverObservationTest {
         timer.shutdownNow()
     }
 
-    private fun publish(tag: String, state: String) {
+    private fun publish(tag: String, state: String, bounds: String = "[20,20][60,60]") {
         tags.add(tag)
-        E2eProjectionRegistry.publish(tag, state, owner, "[20,20][60,60]")
+        E2eProjectionRegistry.publish(tag, state, owner, bounds)
     }
 
     private fun read(tag: String, prefix: Boolean = false): JSONArray {
@@ -184,6 +184,80 @@ class SemanticDriverObservationTest {
             ClassParameter.from(Float::class.javaPrimitiveType, 50f),
             ClassParameter.from(Float::class.javaPrimitiveType, endY))
 
+    private fun tap(tag: String, evidence: String, point: Map<String, String> = emptyMap()): Boolean =
+        ReflectionHelpers.callInstanceMethod(driver, "tapRenderedNode",
+            ClassParameter.from(Map::class.java, mapOf(
+                "tag" to tag, "path" to evidence, "bounds" to "[20,20][60,60]",
+            ) + point))
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun mapInputRevalidatesTheExposedPixelEvenWhenTheSurfaceItselfHasNotChanged() {
+        val tag = "parity:map-surface"
+        val state = "enabled:true:window-focus:true"
+        val point = mapOf("x" to "50", "y" to "55")
+        publish(tag, state)
+        publish("parity:page:map", state, "[0,0][100,100]")
+        publish("parity:instrument", state, "[35,35][45,45]")
+        val evidence = read(tag).getJSONObject(0).getString("semantic-path")
+        assertTrue(tap(tag, evidence, point))
+        val stroke = GestureProbe.gestures.single().getStroke(0)
+        assertEquals(80L, stroke.duration)
+        val bounds = android.graphics.RectF()
+        stroke.path.computeBounds(bounds, true)
+        assertEquals(50f, bounds.left, 0.01f)
+        assertEquals(55f, bounds.top, 0.01f)
+        assertTrue(drag(tag, evidence))
+        assertEquals(650L, GestureProbe.gestures.last().getStroke(0).duration)
+        publish("parity:instrument", state, "[46,49][60,60]")
+        assertEquals(evidence, read(tag).getJSONObject(0).getString("semantic-path"))
+        assertFalse(tap(tag, evidence, point))
+        assertFalse(drag(tag, evidence))
+        assertEquals(2, GestureProbe.gestures.size)
+        assertEquals(0, ImeProbe.reads)
+    }
+
+    @Test fun mapRejectsMissingOrStaleGeometryWithoutSubstitutingACenterTap() {
+        val tag = "parity:map-surface"
+        val point = mapOf("x" to "50", "y" to "55")
+        val state = "enabled:true:window-focus:true"
+        publish(tag, state)
+        val evidence = read(tag).getJSONObject(0).getString("semantic-path")
+        assertFalse(tap(tag, evidence))
+        assertFalse(tap(tag, evidence, point - "x"))
+        assertFalse(tap(tag, evidence, point + ("x" to "NaN")))
+        assertFalse(tap(tag, evidence, point + ("y" to "60")))
+        assertFalse(drag(tag, evidence, 55f))
+        for (unready in listOf("enabled:false:window-focus:true", "enabled:true:window-focus:false")) {
+            publish(tag, unready)
+            val current = read(tag).getJSONObject(0).getString("semantic-path")
+            assertFalse(tap(tag, current, point))
+            assertFalse(drag(tag, current))
+        }
+        E2eProjectionRegistry.remove(tag, owner)
+        publish(tag, state)
+        assertFalse(tap(tag, evidence, point))
+        assertFalse(drag(tag, evidence))
+        publish(tag, state, "[25,20][65,60]")
+        val moved = read(tag).getJSONObject(0).getString("semantic-path")
+        assertFalse(tap(tag, moved, point))
+        assertFalse(drag(tag, moved))
+        assertTrue(GestureProbe.gestures.isEmpty())
+    }
+
+    @Test fun playbackUsesTheRetainedControlAndNeverAReplacementAtTheSamePosition() {
+        val tag = "parity:playback-play-toggle"
+        val state = "enabled:true:window-focus:true"
+        publish(tag, state)
+        val evidence = read(tag).getJSONObject(0).getString("semantic-path")
+        assertFalse(tap(tag, evidence, mapOf("x" to "50", "y" to "55")))
+        assertTrue(tap(tag, evidence))
+        E2eProjectionRegistry.remove(tag, owner)
+        publish(tag, state)
+        assertFalse(tap(tag, evidence))
+        assertEquals(1, GestureProbe.gestures.size)
+    }
+
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun dragSubmitsTheWholePathWithoutReadingTheAccessibilityTree() {
@@ -243,16 +317,19 @@ class SemanticDriverObservationTest {
         assertTrue(GestureProbe.gestures.isEmpty())
     }
 
-    @Test fun rejectedOrCancelledDragsFailWithoutRetryingInput() {
-        val tag = "parity:test-scroll"
+    @Test fun rejectedOrCancelledGesturesFailWithoutRetryingInput() {
+        val tag = "parity:map-surface"
         publish(tag, "enabled:true:window-focus:true")
         val evidence = read(tag).getJSONObject(0).getString("semantic-path")
-        GestureProbe.deliver = { _, _ -> false }
-        assertThrows(RuntimeException::class.java) { drag(tag, evidence) }
-        assertEquals(1, GestureProbe.gestures.size)
-        GestureProbe.deliver = { gesture, callback -> callback?.onCancelled(gesture); true }
-        assertThrows(RuntimeException::class.java) { drag(tag, evidence) }
-        assertEquals(2, GestureProbe.gestures.size)
+        for (send in listOf({ drag(tag, evidence) }, { tap(tag, evidence, mapOf("x" to "50", "y" to "55")) })) {
+            val before = GestureProbe.gestures.size
+            GestureProbe.deliver = { _, _ -> false }
+            assertThrows(RuntimeException::class.java) { send() }
+            assertEquals(before + 1, GestureProbe.gestures.size)
+            GestureProbe.deliver = { gesture, callback -> callback?.onCancelled(gesture); true }
+            assertThrows(RuntimeException::class.java) { send() }
+            assertEquals(before + 2, GestureProbe.gestures.size)
+        }
     }
 
     @Implements(AccessibilityService::class)

@@ -52,6 +52,16 @@ The qualification audit checks helpers for new shell gestures and the ADB
 transport rejects them at runtime. The controlled failure was in drag
 delivery. Neither tap was implicated in a hosted failure.
 
+## Android ownship selection (December 20)
+
+The [map-follow](https://github.com/aerobag/aerobag/actions/runs/50686539197/job/156407869893)
+and [layer-toggle](https://github.com/aerobag/aerobag/actions/runs/50686539197/job/156407869860)
+tests stopped **before** tapping Bad AP. GPS was selected and already supplied
+a position, which made the map-follow probe available. Keep the guard against
+an already satisfied transition. Require the active ownship source to be
+`__bad_autopilot__` with a position, then check the map probe. A position
+from another source cannot establish that the selection worked.
+
 ## Android popup rendering (December 20)
 
 [Run 50642739642](https://github.com/aerobag/aerobag/actions/runs/50642739642/job/156270269834)

@@ -86,6 +86,11 @@ function ownshipState(entries) {
   } : null;
 }
 
+export async function readPositionedBadAutopilot(driver) {
+  const state = ownshipState(await driver.readProjection("parity:ownship-state:"));
+  return state?.source === "__bad_autopilot__" && state.position !== "none" ? state : null;
+}
+
 function liveOverlayState(entries) {
   const id = idOf(entries);
   const match = /metars:(\d+):pireps:(\d+):obstacles:(\d+):tfrs:(\d+)/.exec(id ?? "");
@@ -307,12 +312,7 @@ async function enableDeterministicOwnship(runtime) {
     "select Bad Autopilot ownship",
     "ownship-source-button",
     "__bad_autopilot__",
-    {
-      complete: async () => {
-        const state = ownshipState(await runtime.driver.readProjection("parity:ownship-state:"));
-        return state?.source === "__bad_autopilot__" && state.position !== "none" ? state : null;
-      },
-    },
+    { complete: () => readPositionedBadAutopilot(runtime.driver) },
   );
   const initialOwnship = projectionId((await runtime.driver.readProjection(
     "parity:ownship-state:",

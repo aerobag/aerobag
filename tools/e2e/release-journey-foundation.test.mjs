@@ -5925,6 +5925,7 @@ test("native Android deterministic ownship uses the shared typed chooser contrac
   assert.match(chooser, /if \(await driver\.readOption/);
   assert.doesNotMatch(chooser, /readAction\("ownship-source-button"\)\) === null/);
   assert.match(chooser, /driver\.selectOption\(/);
+  assert.match(chooser, /await readPositionedBadAutopilot\(driver\).*queryMapFollowProbe\(serial\)/);
   assert.doesNotMatch(chooser, /dumpAndroid|BAD_AUTOPILOT_SOURCE_TAG/);
 });
 

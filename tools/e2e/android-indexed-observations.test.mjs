@@ -18,7 +18,7 @@ import {
 } from "./semantic-journey-driver.mjs";
 import { dragFollowingMap, inspectTerrainSpot, readFollowingMapTarget, readMapFollowProbe } from "./android-map-gestures.mjs";
 import { createJourneyRuntime } from "./release-journey-runtime.mjs";
-import { seekReceiverReplay, selectAndroidSettingsSliderStop, selectTrayOptionMatching } from "./release-journey-implementations.mjs";
+import { readPositionedBadAutopilot, seekReceiverReplay, selectAndroidSettingsSliderStop, selectTrayOptionMatching } from "./release-journey-implementations.mjs";
 import { androidTag, queryAndroidExactProjection, queryAndroidSemanticNodes, rectOfBounds,
   clickAndroidSemanticNode, dragAndroidSemanticNode, androidSemanticTargetStateMatches, androidSemanticReadinessStateMatches,
   androidFailureResult, tapRetainedAndroidTarget,
@@ -842,6 +842,28 @@ test("native gesture readiness takes one device snapshot, retaining follow and o
   assert.deepEqual(failed.artifacts, ["gesture.png"]);
   assert.match(native, /const result = args\.result \?\? createTestResult\("android\.map-follow-ctr-gesture-smoke"\)/);
   assert.match(native, /writeFileSync\(join\(E2E_ARTIFACT_DIR, "result\.json"\)/);
+});
+
+test("a GPS position on the map cannot complete the Bad Autopilot selection", async () => {
+  const { driver, snapshots, respondWith } = device();
+  const ownship = projections.get("parity:ownship-state:");
+  const position = "47.49,-122.22";
+  const publish = (source, fix) => snapshots.set(ownship, {
+    "state-description": `mode:live:source:${source}:draw:true:position:${fix}:track:347`,
+  });
+  snapshots.set(projections.get("parity:map-follow-state:"), {
+    "state-description": "following:1:ownship-x:300:ownship-y:700:center-x:500:center-y:500:zoom-centi:1139",
+  });
+  assert.equal(await readPositionedBadAutopilot(driver), null);
+  publish("android-gps", position);
+  assert.equal(readMapFollowProbe(driver).following, true);
+  assert.equal(await readPositionedBadAutopilot(driver), null);
+  publish("__bad_autopilot__", "none");
+  assert.equal(await readPositionedBadAutopilot(driver), null);
+  publish("__bad_autopilot__", position);
+  assert.equal((await readPositionedBadAutopilot(driver)).position, position);
+  respondWith({ status: 28, stdout: "", stderr: "provider busy" });
+  await assert.rejects(readPositionedBadAutopilot(driver), TransientObservationError);
 });
 
 test("native map-follow state uses the shared scalar reader for presence and absence", () => {

@@ -67,6 +67,7 @@ import { LOCAL_PERSISTENCE_PROJECTION, persistenceReceiptFromNode, restartAndroi
 import { loadReleaseJourneyFixture } from "./release-journey-fixture.mjs";
 import {
   offlineSyncButtonIsIdle,
+  readPositionedBadAutopilot,
   releaseJourneyImplementation,
 } from "./release-journey-implementations.mjs";
 import { RELEASE_JOURNEYS } from "./release-journey-registry.mjs";
@@ -722,7 +723,8 @@ async function selectBadAutopilotSource(serial, result) {
       "__bad_autopilot__",
       readyOption,
     ),
-    complete: async () => queryMapFollowProbe(serial),
+    // A GPS fix can already put an aircraft on the map before this tap.
+    complete: async () => (await readPositionedBadAutopilot(driver)) ? queryMapFollowProbe(serial) : null,
     responseTimeoutMs: E2E_TIMING.userTransitionDeadlineMs,
   });
 }

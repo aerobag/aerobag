@@ -33,6 +33,57 @@ when a newer push canceled its predecessor. Do not call a repeated application
 timeout an infrastructure flake without examining its retained action/rendering
 evidence. This does not add a second full qualification wait before staging.
 
+## Android timing advisory
+
+Open [End-to-end CI](https://github.com/aerobag/aerobag/actions/workflows/e2e-ci.yml)
+and select a first-attempt **E2E main** run. Its summary under **E2E aggregate**
+shows the next forecast, the score so far, and links from past warnings to the
+jobs that tested them. The advisory runs after the required verdict, including
+on red runs. It has no vote in qualification.
+
+**What gets predicted?** Will a control in a particular Android release-journey
+shard hit its action or completion deadline on the very next main push or
+scheduled run? The [reporter](../../tools/ci/android_timing.py) groups
+`diagnostics.user_transitions` by shard and `ready_state.test_id`. Each
+successful shard supplies one median of `response_ms - response_target_ms`
+per control. This excludes setup, skipped actions and controls without an ID.
+Three consecutive positive medians trigger a warning. Six taps in one run
+still supply one observation. During warmup the summary shows measured times.
+
+**How to read the score.** Each saved prediction is tested once. A failure
+requires a failed action or completion whose measured response reached its
+`response_budget_ms`. A slow pass is still a pass. Compare the deadline rate
+among warned controls with the rate among controls that had enough history
+and received no warning. The summary also reports how many forecastable
+failures were caught. Check the counts before trusting a percentage.
+Repeated forecasts for a control can share observations.
+
+An exploratory replay of runs #371–391 includes the failures that led to
+this rule. It would have
+warned before the [December 12](https://github.com/aerobag/aerobag/actions/runs/48920002240/job/150461002797)
+and [December 20](https://github.com/aerobag/aerobag/actions/runs/50642739642/job/156270269834)
+Layers timeouts and missed the [December 16 airport panel](https://github.com/aerobag/aerobag/actions/runs/49885059096/job/153740340319).
+Three warnings would have been false alarms and one could not be scored.
+All six came before the graphics change in run #389. Live scoring starts
+with an empty history so the replay cannot inflate the measured results.
+
+If a shard stops early, its recorded deadline failure still counts. Other
+predictions in that shard are unscored, as are missing controls and missing
+reports. Gaps break the three-run streak. The summary counts deadline failures
+without a forecast separately. Reruns, PRs, tags and manual runs cannot add
+votes or erase a first-attempt failure. A warning identifies a symptom.
+Use the linked evidence to diagnose its cause.
+
+The `android-timing-v1` artifact contains `summary.md` and `report.json`.
+Download it from the summary or use `gh run download RUN_ID -n android-timing-v1`.
+`score` holds counts and recent events. `runs` retains up to 90 outcomes plus
+the preceding forecast. Each shard records the job, emulator, reported graphics
+adapter, and control medians for action, completion and overall response.
+`warning` is true, false or null (insufficient evidence). The next run reads
+this compact history before the original diagnostics expire. If history is
+unavailable, the score starts fresh. Change the artifact name and schema when
+changing the rule so different experiments stay separate.
+
 ## Android gesture delivery (December 20)
 
 The [December 16 airport scroll](#airport-info-drag-delivery-december-16)

@@ -637,6 +637,9 @@ jobs:
           retention-days: 14
 
   qualification-result:
+    permissions:
+      contents: read
+      actions: read
     name: ${{ (inputs.repetitions && inputs.repetitions != '1') && 'Journey stability' || (startsWith(github.ref_name, 'candidate-') && 'Candidate qualification' || (github.ref_type == 'tag' && 'Release qualification' || 'E2E aggregate')) }}
     if: ${{ always() }}
     needs:
@@ -673,3 +676,51 @@ jobs:
             [[ "$result" == "success" ]] || failed=1
           done
           exit "$failed"
+
+      # Keep evidence from red runs as well as green ones. These steps never
+      # decide qualification and only first attempts on main publish forecasts.
+      - name: Check out Android timing reporter
+        id: timing-code
+        if: >-
+          ${{ !cancelled() && github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
+              (github.event_name == 'push' || github.event_name == 'schedule') }}
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci/android_timing.py
+          sparse-checkout-cone-mode: false
+      - name: Evaluate previous warnings and forecast the next Android run
+        id: timing
+        if: ${{ !cancelled() && steps.timing-code.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/ci/android_timing.py "$RUNNER_TEMP/android-timing"
+      - name: Save Android timing history
+        id: timing-upload
+        if: ${{ !cancelled() && steps.timing.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-timing-v1
+          path: ${{ runner.temp }}/android-timing
+          if-no-files-found: error
+          retention-days: 90
+      - name: Show Android timing advisory
+        if: ${{ !cancelled() && steps.timing-code.outcome != 'skipped' }}
+        continue-on-error: true
+        env:
+          SAVED: ${{ steps.timing-upload.outcome }}
+          ARTIFACT_URL: ${{ steps.timing-upload.outputs.artifact-url }}
+        run: |
+          if [[ "$SAVED" == success ]]; then
+            cat "$RUNNER_TEMP/android-timing/summary.md" >> "$GITHUB_STEP_SUMMARY"
+            printf '\n[Download Android timing history and scores](%s)\n' "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '## Android timing unavailable' >> "$GITHUB_STEP_SUMMARY"
+            echo 'No forecast was saved. See the timing steps in E2E aggregate.' >> "$GITHUB_STEP_SUMMARY"
+          fi

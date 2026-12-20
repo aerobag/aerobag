@@ -19,5 +19,19 @@
     "confidence": "unknown",
     "evidence": ["https://github.com/aerobag/aerobag/actions/runs/49050236360/job/150879387180", "https://github.com/aerobag/aerobag/actions/runs/49050236360/job/150947043851"],
     "notes": "SDK install exceeded its existing 600-second deadline while last buffered output showed system.img unpacking. Fresh runner recovered. The download/I/O/scheduling cause is unproven."
+  },
+  "49885059096": {
+    "family": "android-drag-input-delivery",
+    "disposition": "fix",
+    "confidence": "supported",
+    "evidence": ["https://github.com/aerobag/aerobag/actions/runs/49885059096/job/153740340319", "https://github.com/aerobag/aerobag/commit/bd1808b7415f4e61583e06c63dccb26d0f12bf6d"],
+    "notes": "Delaying DOWN by 665 or 900 ms left shell swipe with zero MOVE samples and the KSEA card at zero. Dispatching the full gesture delivered 41 movement samples and scrolled at both delays. The original hosted capture omitted MOVE events."
+  },
+  "50642739642": {
+    "family": "android-emulator-popup-rendering",
+    "disposition": "fix",
+    "confidence": "demonstrated",
+    "evidence": ["https://github.com/aerobag/aerobag/actions/runs/50642739642/job/156270269834", "https://github.com/aerobag/aerobag/actions/runs/48920002240/job/150461002797"],
+    "notes": "The app handled the tap and waited for emulator graphics during the popup draw. Under a controlled CPU limit, the archived receiver replay failed all seven ANGLE trials at the traffic menu and passed all seven with direct SwiftShader. The host's exact load remains unknown."
   }
 }

@@ -156,10 +156,15 @@ test("Android renderer recovery is bounded to one retry per journey repetition",
   assert.match(repetitions, /return "\$status"/);
 });
 
-test("Android emulator readiness enables real HWUI drawing", () => {
+test("Android emulators use direct SwiftShader with real HWUI drawing", () => {
   const launcher = readFileSync(
     new URL("../../ui/android-app/scripts/start_emulator_stack.sh", import.meta.url),
     "utf8",
+  );
+  assert.deepEqual(
+    [...launcher.matchAll(/^\s*-gpu\s+(\S+)/gm)].map((match) => match[1]),
+    ["swiftshader"],
+    "the emulator's software default can select ANGLE over Vulkan and stall popup rendering",
   );
   assert.match(
     launcher,
